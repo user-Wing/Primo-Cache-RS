@@ -15,7 +15,7 @@ $action = $env:PRIMO_ACTION
 function Assert-File($path, $hash) {
     $item = Get-Item -LiteralPath $path
     if ($item.PSIsContainer -or $item.Attributes -band 1024 -or $hash -notmatch '^[a-f0-9]{64}$' -or
-        (Get-FileHash -LiteralPath $path).Hash -ne $hash) {throw "文件与当前构建不匹配，请核对版本  $path"}
+        (Get-FileHash -LiteralPath $path).Hash -ne $hash) {throw "文件与当前构建不匹配，请核对版本。更新时请先卸载旧服务再安装  $path"}
 }
 
 function Install-Local {
@@ -37,7 +37,7 @@ function Install-Local {
         $null = & "$system\sc.exe" create $driver type= kernel start= demand error= normal binPath= $sys
         if ($LASTEXITCODE) {throw "驱动登记失败  $LASTEXITCODE"}
         $registered = $true
-        $null = New-Service -Name $service -DisplayName 'PrimoCache-RS Read Cache' -BinaryPathName $command -StartupType Automatic
+        $null = New-Service -Name $service -DisplayName 'PrimoCache-RS Volume Cache' -BinaryPathName $command -StartupType Automatic
         $created = $true
         Start-Service -Name $service
     } catch {
@@ -152,7 +152,7 @@ function Connect-Target($target) {
 
 function Approve-Task {
     $request = $env:PRIMO_REQUEST
-    if ($request -cnotmatch '^start [0-9]+ (-|[0-9a-f-]{36})( [0-9a-f-]{36},[0-9]+,[0-9]+){1,16}$') {throw '任务格式无效'}
+    if ($request.Length -gt 2048 -or $request -cnotmatch '^start [0-9]+ (-|[0-9a-f-]{36})( [0-9a-f-]{36},[0-9]+,[0-9]+(,[0-9]+,[0-9]+,[0-9]{1,5},[0-4],[0-3],(4|64|1024))?){1,16}$') {throw '任务格式无效'}
     $parts = $request.Split(' ')
     $cache = if ($parts[2] -ne '-') {(Find-Volume $parts[2]).Disk.Number} else {-1}
     $targets = foreach ($part in $parts[3..($parts.Length-1)]) {Get-Target $part.Split(',')[0]}

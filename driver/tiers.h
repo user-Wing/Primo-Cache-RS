@@ -70,6 +70,19 @@ static void BeginWrite(COHERENCE *state, MEMORY_SLOT *ram, LONG64 nram,
     }
 }
 
+// A logical cache block may contain several individually valid 4 KiB sectors.
+// Revoke the entire block even for an unaligned or partial overwrite.
+static void BeginBlockWrite(COHERENCE *state, MEMORY_SLOT *ram, LONG64 nram,
+    SLOT *file, LONG64 nfile, LONG64 offset, ULONG bytes, ULONG block)
+{
+    if (block > BLOCK && offset >= 0 && bytes && bytes <= MAX_READ) {
+        ULONG prefix = (ULONG)(offset % block);
+        offset -= prefix;
+        bytes = (prefix + bytes + block - 1) & ~(block - 1);
+    }
+    BeginWrite(state, ram, nram, file, nfile, offset, bytes);
+}
+
 static BOOLEAN ReadRange(MEMORY_SLOT *slots, LONG64 capacity, COHERENCE *state,
     LONG64 epoch, LONG64 key, ULONG count, UCHAR *buffer)
 {

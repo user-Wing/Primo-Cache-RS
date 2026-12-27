@@ -6,6 +6,49 @@
 #include "coherence.h"
 #include "tiers.h"
 #include "topology.h"
+#include "write_queue.h"
+
+static void TestWriteQueue(void)
+{
+    WRITE_RECORD records[10] = {0};
+    WRITE_FIFO q = {records, 10, 6, 4, 9, 0, 0, 1000, 0, 100};
+    for (ULONG i = 0; i < 9; ++i) {
+        records[(i+4)%10].Offset = i * BLOCK;
+        records[(i+4)%10].Since = 100;
+    }
+    assert(FitsWrite(0, BLOCK, BLOCK, 1));
+    assert(!FitsWrite(0, BLOCK, BLOCK-1, 1));
+    assert(!FitsWrite(1, BLOCK, 2*BLOCK, 1));
+    assert(!FitsWrite(-4096, BLOCK, BLOCK, 1));
+    assert(!FitsWrite(0, 2*BLOCK, 2*BLOCK, 1));
+    assert(!FitsWrite(0, BLOCK-1, BLOCK, 1));
+    assert(!FitsWrite(0x7ffffffffffff000ll, BLOCK, 0x7fffffffffffffffll, 1));
+    assert(!DueWrites(&q, 1099) && DueWrites(&q, 1100) == 9);
+    q.Mode = 1;
+    assert(!DueWrites(&q, 349) && DueWrites(&q, 350) == 1);
+    q.Flags = 1;
+    assert(DueWrites(&q, 101) == 1);
+    q.Mode = 2;
+    assert(!DueWrites(&q, 349) && DueWrites(&q, 350) == 9);
+    q.Mode = 3;
+    assert(DueWrites(&q, 110) == 7);
+    q.Mode = 4;
+    assert(DueWrites(&q, 600) == 4);
+    assert(WriteRun(&q, 9) == 2);
+    assert(!ConsumeWrites(&q, 2, FALSE, 8192, 700));
+    assert(!ConsumeWrites(&q, 2, TRUE, 4096, 700));
+    assert(q.Head == 4 && q.Count == 9);
+    assert(ConsumeWrites(&q, 2, TRUE, 8192, 700));
+    assert(WriteRun(&q, 7) == 4);
+    assert(ConsumeWrites(&q, 4, TRUE, 16384, 700));
+    records[2].Offset = records[0].Offset;
+    assert(WriteRun(&q, 3) == 2);
+    assert(ConsumeWrites(&q, 2, TRUE, 8192, 701));
+    assert(WriteRun(&q, 1) == 1 && records[q.Head].Offset == 6 * BLOCK);
+    assert(ConsumeWrites(&q, 1, TRUE, 4096, 702));
+    assert(!q.Head && !q.Count && !DueWrites(&q, 2000));
+    puts("Deferred write bounds, five schedules, short I/O, overwrite order and tier wrap passed");
+}
 
 static void TestTopology(void)
 {
@@ -78,6 +121,12 @@ static void TestWrites(void)
     BeginWrite(&state, ram, 4, NULL, 0, -1, BLOCK);
     EndChange(&state);
     assert(!ReadRange(ram, 4, &state, state.Epoch, 2, 1, out));
+    FillL1(&ram[0], &state, state.Epoch, 0, in);
+    FillL1(&ram[1], &state, state.Epoch, 17, in);
+    BeginBlockWrite(&state, ram, 4, NULL, 0, 15 * BLOCK, 512, 65536);
+    EndChange(&state);
+    assert(!ReadRange(ram, 4, &state, state.Epoch, 0, 1, out));
+    assert(ReadRange(ram, 4, &state, state.Epoch, 17, 1, out));
     volatile LONG64 reserved = 0;
     LONG64 charge = CacheCharge(32ull << 20, 0);
     assert(Reserve(&reserved, charge, 2 * charge));
@@ -243,6 +292,7 @@ static void TestMixedRanges(void)
 int main(void)
 {
     TestTopology();
+    TestWriteQueue();
     TestWrites();
     TestTiers();
     TestMixedRanges();

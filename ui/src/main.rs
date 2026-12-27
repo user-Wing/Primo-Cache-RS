@@ -114,7 +114,7 @@ fn panel(title: &'static str) -> Div {
         .min_w_0()
         .h_full()
         .px(px(22.))
-        .pt(px(24.))
+        .pt(px(31.))
         .pb(px(20.))
         .gap(px(16.))
         .bg(rgb(0xffffff))
@@ -124,7 +124,7 @@ fn panel(title: &'static str) -> Div {
         .child(
             div()
                 .absolute()
-                .top(px(-12.))
+                .top(px(4.))
                 .left(px(14.))
                 .px(px(8.))
                 .bg(rgb(0xffffff))
@@ -476,7 +476,26 @@ impl Config {
         let mut spec = self.spec.clone();
         spec.ram = self.ram.read(cx).value().parse().unwrap_or(0);
         spec.ssd = self.ssd.read(cx).value().parse().unwrap_or(0);
+        if spec.ram_read.is_some() {
+            spec.ram_read = self.ram_read.read(cx).value().parse().ok();
+        }
+        if spec.ssd_read.is_some() {
+            spec.ssd_read = self.ssd_read.read(cx).value().parse().ok();
+        }
+        spec.override_seconds = self.seconds.read(cx).value().parse().unwrap_or(0);
         let plan = kernel::service::allocation(&spec);
+        let split = |i: Option<usize>| {
+            plan.as_ref().map_or("—".into(), |shares| {
+                let (mut read, mut write) = (0, 0);
+                for (idx, share) in shares.iter().enumerate() {
+                    if i.is_none_or(|v| idx == v) {
+                        read += share.read.iter().sum::<u64>();
+                        write += share.write.iter().sum::<u64>();
+                    }
+                }
+                format!("{read} / {write}")
+            })
+        };
         let cell = || div().flex_1().min_w_0().flex().justify_center();
         let table_row = || {
             row()
@@ -494,48 +513,40 @@ impl Config {
             .child(div().w(px(160.)).child("目标逻辑卷"))
             .children(
                 (if self.service {
-                    ["缓存策略", "一级缓存", "二级缓存", "L1 计划", "L2 计划"]
+                    [
+                        "缓存策略",
+                        "一级缓存",
+                        "二级缓存",
+                        "延时写入",
+                        "读 / 写 MiB",
+                    ]
                 } else {
                     ["缓存策略", "一级缓存", "二级缓存", "延时写入", "预取"]
                 })
                 .map(|t| cell().child(t)),
             );
-        let global =
-            table_row()
-                .bg(rgb(0xeef7ff))
-                .child(div().w(px(160.)).child("缓存任务（全局）"))
-                .when(self.service, |d| {
-                    d.child(cell().child("仅读"))
-                        .children(
-                            spec.enabled(None)[..2]
-                                .iter()
-                                .map(|&on| cell().child(label(on))),
-                        )
-                        .children([true, false].map(|ram| {
-                            cell().child(plan.as_ref().map_or("—".into(), |items| {
-                                format!(
-                                    "{} MiB",
-                                    items
-                                        .iter()
-                                        .map(|(r, s)| if ram { r } else { s })
-                                        .sum::<u64>()
-                                )
-                            }))
-                        }))
-                })
-                .when(!self.service, |d| {
-                    d.child(cell().child(button(spec.strategy.label(), true).on_click(
-                        cx.listener(|v, _, _, cx| {
-                            v.spec.strategy = match v.spec.strategy {
-                                Strategy::ReadWrite => Strategy::Read,
-                                Strategy::Read => Strategy::Write,
-                                Strategy::Write => Strategy::ReadWrite,
-                            };
-                            v.edited(cx);
-                        }),
-                    )))
-                    .children(spec.enabled(None).map(|on| cell().child(label(on))))
-                });
+        let global = table_row()
+            .bg(rgb(0xeef7ff))
+            .child(div().w(px(160.)).child("缓存任务（全局）"))
+            .child(
+                cell().child(button(spec.strategy.label(), true).on_click(cx.listener(
+                    |v, _, _, cx| {
+                        v.spec.strategy = match v.spec.strategy {
+                            Strategy::ReadWrite => Strategy::Read,
+                            Strategy::Read => Strategy::Write,
+                            Strategy::Write => Strategy::ReadWrite,
+                        };
+                        v.edited(cx);
+                    },
+                ))),
+            )
+            .children(
+                spec.enabled(None)
+                    .into_iter()
+                    .take(if self.service { 3 } else { 4 })
+                    .map(|on| cell().child(label(on))),
+            )
+            .when(self.service, |d| d.child(cell().child(split(None))));
         let mut list = div()
             .flex_1()
             .min_h_0()
@@ -575,7 +586,7 @@ impl Config {
                 .test_support();
             let switches = [p.l1, p.l2, p.delay, p.prefetch]
                 .into_iter()
-                .take(if self.service { 2 } else { 4 })
+                .take(if self.service { 3 } else { 4 })
                 .enumerate()
                 .map(|(col, value)| {
                     let text = value.map_or_else(
@@ -609,32 +620,19 @@ impl Config {
                 table_row()
                     .id(("volume-policy", i))
                     .child(div().w(px(160.)).child(root.clone()))
-                    .when(!self.service, |d| {
-                        d.child(cell().id("strategy").child(choose))
-                    })
-                    .when(self.service, |d| {
-                        d.child(cell().child(if spec.read_tiers(i) == (false, false) {
-                            "不可读"
-                        } else {
-                            "仅读"
-                        }))
-                    })
+                    .child(cell().id("strategy").child(choose))
                     .children(switches)
-                    .when(self.service, |d| {
-                        d.children([true, false].map(|ram| {
-                            cell().child(plan.as_ref().map_or("—".into(), |items| {
-                                format!("{} MiB", if ram { items[i].0 } else { items[i].1 })
-                            }))
-                        }))
-                    }),
+                    .when(self.service, |d| d.child(cell().child(split(Some(i))))),
             );
         }
         let reset = button("重置卷设置", false)
             .on_click(cx.listener(|v, _, _, cx| {
                 if v.service {
                     for p in v.spec.overrides.values_mut() {
+                        p.strategy = None;
                         p.l1 = None;
                         p.l2 = None;
+                        p.delay = None;
                     }
                 } else {
                     v.spec.overrides.clear();
@@ -654,9 +652,9 @@ impl Config {
             .child(global)
             .child(list);
         div().flex_1().min_h_0().flex().flex_col().gap(px(12.))
-            .child(row().child(div().flex_1().child(if self.service {"点击一级或二级缓存开关，切换继承、启用或禁用。"} else {"点击策略或开关可循环切换。继承项跟随任务设置，括号中显示实际状态。"})).child(reset))
+            .child(row().child(div().flex_1().child(if self.service {"点击策略或开关可逐卷切换。括号内为继承值，容量按启用卷分配。"} else {"点击策略或开关可循环切换。继承项跟随任务设置，括号中显示实际状态。"})).child(reset))
             .child(table)
-            .child(div().text_color(rgb(MUTED)).text_size(px(13.)).child(if self.service {plan.err().unwrap_or_else(||"后台仅使用读空间，每层按启用的卷数分配。仅写策略请先在文件实验中调整。".into())} else {"缓存空间由任务共享。仅读策略不缓写，仅写策略需启用延时写入。容量及全局开关在基本设置中修改。".into()}))
+            .child(div().text_color(rgb(MUTED)).text_size(px(13.)).child(if self.service {plan.err().unwrap_or_else(||"仅读卷使用写穿。仅写卷需要启用延时写入。各层的读写比例可在高级设置中调整。".into())} else {"缓存空间由任务共享。仅读策略不缓写，仅写策略需启用延时写入。容量及全局开关在基本设置中修改。".into()}))
     }
 
     fn advanced(&self, cx: &mut Context<Self>) -> Div {
@@ -687,6 +685,8 @@ impl Config {
                 .child("%")
                 .child(div().text_color(rgb(MUTED)).child(if enabled {
                     format!("写 {write}")
+                } else if self.service {
+                    "自动分配".into()
                 } else {
                     "读写共享".into()
                 }))
@@ -718,21 +718,33 @@ impl Config {
         });
         let help = |hint: &'static str| div().text_color(rgb(MUTED)).text_size(px(13.)).child(hint);
         let busy = self.toggle(
-            "无视 Windows 忙碌",
+            if self.service {
+                "卷忙时也按占用率刷回"
+            } else {
+                "无视 Windows 忙碌"
+            },
             s.ignore_busy && pressure,
             pressure,
             |s| s.ignore_busy = !s.ignore_busy,
             cx,
         );
         let release = self.toggle(
-            "写入后释放相应缓存",
+            if self.service {
+                "刷回后释放 L1 写入副本"
+            } else {
+                "写入后释放相应缓存"
+            },
             !s.keep_after_flush,
             true,
             |s| s.keep_after_flush = !s.keep_after_flush,
             cx,
         );
         let transfer = self.toggle(
-            "L1 槽位冲突时将缓写数据移至 L2",
+            if self.service {
+                "L1 写空间满后继续使用 L2"
+            } else {
+                "L1 槽位冲突时将缓写数据移至 L2"
+            },
             s.spill && spill,
             spill,
             |s| s.spill = !s.spill,
@@ -750,15 +762,39 @@ impl Config {
         let schedule = panel("延时写入高级设置")
             .gap(px(12.))
             .child(row().gap(px(6.)).children(modes))
-            .child(help(hint))
+            .child(
+                div()
+                    .text_color(rgb(MUTED))
+                    .text_size(px(13.))
+                    .child(if self.service {
+                        hint.replace("系统空闲", "卷空闲")
+                    } else {
+                        hint.into()
+                    }),
+            )
             .child(busy)
             .child(release)
             .child(transfer)
             .child(div().h(px(1.)).bg(rgb(LINE)))
-            .child(suspend.test_support())
-            .child(self.toggle("关机时跳过刷入缓写数据", false, false, |_| {}, cx))
-            .child(help(power_hint));
-        let note = "仅用于隔离文件。延时写入须在任务或卷上开启。二级待写数据不提供断电恢复，设备断开或进程退出可能丢失未刷回数据。";
+            .when(!self.service, |d| {
+                d.child(suspend.test_support()).child(self.toggle(
+                    "关机时跳过刷入缓写数据",
+                    false,
+                    false,
+                    |_| {},
+                    cx,
+                ))
+            })
+            .child(help(if self.service {
+                "卷连续 250 毫秒没有新的缓写即视为空闲。系统刷新、待机和关机会先尝试刷回。"
+            } else {
+                power_hint
+            }));
+        let note = if self.service {
+            "易失性延时写可能在数据到达源盘前返回成功。断电或拔盘可能损坏文件系统，L2 不提供恢复。"
+        } else {
+            "仅用于隔离文件。延时写入须在任务或卷上开启。二级待写数据不提供断电恢复，设备断开或进程退出可能丢失未刷回数据。"
+        };
         let warning = div()
             .rounded(px(4.))
             .p(px(10.))
@@ -787,7 +823,11 @@ impl Config {
             .child(ram_ratio)
             .child(disk.test_support())
             .child(disk_ratio)
-            .child(help(explanation))
+            .child(help(if self.service {
+                "自动分配时，同层有读写需求则各占一半。读比例 100% 禁用该层写入。无 L1 写空间时可直接缓写到 L2。"
+            } else {
+                explanation
+            }))
             .child(warning);
         row()
             .flex_1()
@@ -803,51 +843,79 @@ impl Config {
         let any_delay = delay || s.overrides.values().any(|p| p.delay == Some(true));
         let prefetch = s.any_prefetch() || s.prefetch;
         let disk = self.ssd.read(cx).value().parse::<u64>().unwrap_or(0) > 0;
-        panel("更多设置")
-            .gap(px(9.))
-            .child(row().child(div().flex_1().child("缓存粒度")).children(
-                [(4, "4 KiB"), (64, "64 KiB"), (1024, "1 MiB")].map(|(size, label)| {
-                    button(label, s.block == size).on_click(cx.listener(move |view, _, _, cx| {
-                        view.spec.block = size;
-                        view.edited(cx);
-                    }))
+        let options = panel(if self.service {
+            "卷缓存策略"
+        } else {
+            "更多设置"
+        })
+        .gap(px(9.))
+        .when(self.service, |d| {
+            d.child(row().child(div().flex_1().child("缓存策略")).children(
+                [Strategy::ReadWrite, Strategy::Read, Strategy::Write].map(|strategy| {
+                    button(strategy.label(), s.strategy == strategy)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.spec.strategy = strategy;
+                            v.edited(cx);
+                        }))
+                        .test_support()
                 }),
             ))
-            .child(div().h(px(1.)).bg(rgb(LINE)))
-            .child(
-                row()
-                    .child(self.toggle(
+        })
+        .child(row().child(div().flex_1().child("缓存粒度")).children(
+            [(4, "4 KiB"), (64, "64 KiB"), (1024, "1 MiB")].map(|(size, label)| {
+                button(label, s.block == size).on_click(cx.listener(move |view, _, _, cx| {
+                    view.spec.block = size;
+                    view.edited(cx);
+                }))
+            }),
+        ))
+        .child(div().h(px(1.)).bg(rgb(LINE)))
+        .child(
+            row()
+                .child(
+                    self.toggle(
                         "启用延时写入",
                         delay,
                         true,
                         |s| s.seconds = if s.seconds == 0 { 10 } else { 0 },
                         cx,
-                    ))
-                    .child(div().flex_1())
-                    .child(
-                        div().w(px(92.)).child(
-                            Input::new(&self.seconds)
-                                .disabled(!any_delay)
-                                .aria_label("延时秒数")
-                                .tab_index(3),
-                        ),
                     )
-                    .child("秒"),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .rounded(px(4.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .bg(rgb(if any_delay { 0xfff2db } else { 0xeff6fc }))
-                    .text_color(rgb(if any_delay { 0x93480d } else { MUTED }))
-                    .child(if any_delay {
-                        "断电、拔盘或崩溃可能丢失尚未刷回的写入。"
-                    } else {
-                        "直接写入源文件，写入时使旧缓存失效。"
-                    }),
-            )
+                    .test_support(),
+                )
+                .child(div().flex_1())
+                .child(
+                    div().w(px(92.)).child(
+                        Input::new(&self.seconds)
+                            .disabled(!any_delay)
+                            .aria_label("延时秒数")
+                            .tab_index(3),
+                    ),
+                )
+                .child("秒"),
+        )
+        .child(
+            div()
+                .text_size(px(13.))
+                .rounded(px(4.))
+                .px(px(10.))
+                .py(px(8.))
+                .bg(rgb(if any_delay { 0xfff2db } else { 0xeff6fc }))
+                .text_color(rgb(if any_delay { 0x93480d } else { MUTED }))
+                .child(if any_delay {
+                    "断电、拔盘或崩溃可能丢失尚未刷回的写入。"
+                } else if self.service {
+                    "默认写穿。由下层设备完成写入后返回。"
+                } else {
+                    "直接写入源文件，写入时使旧缓存失效。"
+                }),
+        );
+        if self.service {
+            return options
+                .child("按卷指定策略和延时开关，或在高级设置中分配读写空间。")
+                .child("使用非系统盘上的 NTFS 数据卷。内存总预算含索引和缓冲区，上限为物理内存的 1/16。")
+                .child(div().text_color(rgb(MUTED)).text_size(px(13.)).child("按所选粒度失效，内部按 4 KiB 校验。二级目录用于选择缓存卷，预取只用于文件实验。"));
+        }
+        options
             .child(self.toggle(
                 "预取上次缓存",
                 s.prefetch,
@@ -918,7 +986,6 @@ impl Render for Config {
                     (Page::Advanced, "延时写入高级设置"),
                 ]
                 .into_iter()
-                .filter(|(page, _)| !self.service || *page != Page::Advanced)
                 .map(|(page, label)| {
                     button(label, self.page == page)
                         .on_click(cx.listener(move |view, _, _, cx| {
@@ -955,7 +1022,11 @@ impl Render for Config {
                     .text_size(px(13.))
                     .child(icon("info", MUTED))
                     .child(if self.service {
-                        "后台服务 · 仅缓存读取"
+                        if (0..self.spec.sources.len()).any(|i| self.spec.enabled(Some(i))[2]) {
+                            "卷缓存 · 易失性延时写"
+                        } else {
+                            "卷缓存 · 写穿"
+                        }
                     } else {
                         "每卷使用独立测试文件，组内共享缓存"
                     }),
@@ -1040,14 +1111,7 @@ impl Render for Config {
                             .flex_1()
                             .gap(px(18.))
                             .child(self.storage(cx))
-                            .child(if self.service {
-                        panel("后台读缓存")
-                         .child("写入直通　·　粒度固定 4 KiB")
-                         .child("请选择非系统盘上的 NTFS 测试卷。后台缓存总内存含索引与缓冲区，不超过物理内存的 1/16。")
-                         .child(format!("可用读比例　L1 {}%　L2 {}%",self.spec.ram_read.unwrap_or(100),self.spec.ssd_read.unwrap_or(100)))
-                         .child("在目标逻辑卷专属设置中选择各卷使用的缓存层并核对分配容量。")
-                         .child(div().text_color(rgb(MUTED)).child("二级目录只用于确定缓存卷，实际文件由服务管理。保存后需在主界面手动启动。"))
-                    }else{self.options(cx)}),
+                            .child(self.options(cx)),
                     })
                     .when(self.page == Page::General, |d| d.child(presets)),
             )

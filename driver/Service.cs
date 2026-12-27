@@ -19,6 +19,8 @@ using Microsoft.Win32.SafeHandles;
 
 internal interface IBinding : IDisposable {
     ulong[] Status();
+    ulong[] WriteBack();
+    void Flush();
 }
 
 internal sealed class Binding : IBinding {
@@ -52,8 +54,8 @@ internal sealed class Binding : IBinding {
     }
 
     SafeFileHandle device, file;
-    bool active;
-    public Binding(Guid volume, Guid depot, ulong ram, ulong ssd, bool dataVolume) {
+    bool active, deferred;
+    public Binding(Guid volume, Guid depot, ulong ram, ulong ssd, bool dataVolume, ulong[] write = null) {
         try {
             if (dataVolume) CheckDataVolume(volume);
             device = PrimoLabV3.Open(@"\\?\Volume{" + volume + "}", false);
@@ -62,7 +64,7 @@ internal sealed class Binding : IBinding {
             bool persistent = false;
             if (ssd != 0) {
                 var root = @"\\?\Volume{" + depot + @"}\";
-                file = Depot.Open(volume, depot, ssd);
+                if (write == null || write[1] == 0) file = Depot.Open(volume, depot, ssd);
                 persistent = file != null;
                 if (!persistent) {
                     ulong available, size, free;
@@ -72,7 +74,8 @@ internal sealed class Binding : IBinding {
                     PrimoLabV3.Resize(file, ssd);
                 }
             }
-            PrimoLabV3.ConfigureRead(device, file, ssd, ram, persistent, dataVolume);
+            PrimoLabV3.ConfigureRead(device, file, ssd, ram, persistent, dataVolume, write);
+            deferred = write != null && write[2] != 0;
             active = true;
         } catch {
             Dispose();
@@ -84,6 +87,8 @@ internal sealed class Binding : IBinding {
         if (s.Length != 16) throw new IOException("Driver update required");
         return s;
     }
+    public ulong[] WriteBack() { return deferred ? PrimoLabV3.WriteBack(device) : null; }
+    public void Flush() { if (deferred) PrimoLabV3.Flush(device); }
     public void Dispose() {
         if (active) {
             try { PrimoLabV3.Configure(device, file, 0, 0); }
@@ -103,7 +108,7 @@ internal sealed class Tasks : IDisposable {
     readonly HashSet<Guid> allowed = new HashSet<Guid>();
     readonly Guid depot;
     readonly Func<ulong,string[]> authorization;
-    readonly Func<Guid,Guid,ulong,ulong,bool,IBinding> bind;
+    readonly Func<Guid,Guid,ulong,ulong,bool,ulong[],IBinding> bind;
     readonly Dictionary<ulong,Dictionary<Guid,IBinding>> groups =
         new Dictionary<ulong,Dictionary<Guid,IBinding>>();
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
@@ -115,13 +120,13 @@ internal sealed class Tasks : IDisposable {
             Guid id = Guid.ParseExact(v, "D");
             if (id == Guid.Empty || id == depot || !allowed.Add(id)) throw new ArgumentException("Volume conflict");
         }
-        bind = (id, cache, ram, ssd, _) => factory != null ? factory(id, ram, ssd)
+        bind = (id, cache, ram, ssd, physical, write) => factory != null ? factory(id, ram, ssd)
             : new Binding(id, cache, ram, ssd, dataVolume);
     }
 
     // A local installation starts empty. The elevated manager approves an exact
     // task and identifies which volumes require the stricter physical path.
-    public Tasks(Func<ulong,string[]> readPlan, Func<Guid,Guid,ulong,ulong,bool,IBinding> factory) {
+    public Tasks(Func<ulong,string[]> readPlan, Func<Guid,Guid,ulong,ulong,bool,ulong[],IBinding> factory) {
         authorization = readPlan;
         bind = factory;
     }
@@ -142,17 +147,27 @@ internal sealed class Tasks : IDisposable {
         bool disk = false;
         foreach (var part in fields.Skip(3)) {
             var values = part.Split(',');
-            if (values.Length != 3) throw new ArgumentException("Expected GUID,L1,L2");
+            if (values.Length != 3 && (approval == null || values.Length != 9))
+                throw new ArgumentException("Expected approved volume with read and optional write settings");
             var key = Guid.ParseExact(values[0], "D");
             if (key == Guid.Empty || key == cache || (approval == null && !allowed.Contains(key)) ||
                 groups.Values.Any(g => g.ContainsKey(key)))
                 throw new ArgumentException("Unapproved or active target");
-            ulong ram = checked(Number(values[1]) * 1048576UL);
-            ulong ssd = checked(Number(values[2]) * 1048576UL);
-            if ((ram | ssd) == 0 || ram > long.MaxValue || ssd > long.MaxValue)
+            var sizes = values.Skip(1).Select(Number).ToArray();
+            for (int i = 0; i < Math.Min(4, sizes.Length); i++) sizes[i] = checked(sizes[i] * 1048576UL);
+            if (sizes.Length == 8) {
+                bool delayed = (sizes[2] | sizes[3]) != 0;
+                if ((sizes[7] != 4 && sizes[7] != 64 && sizes[7] != 1024) ||
+                    (delayed ? sizes[4] == 0 : (sizes[4] | sizes[5] | sizes[6]) != 0) || sizes[4] > 86400 ||
+                    sizes[5] > 4 || sizes[6] > 3 || checked(sizes[0] + sizes[2]) > long.MaxValue)
+                    throw new ArgumentException("Invalid deferred write settings");
+                sizes[1] = checked(sizes[1] + sizes[3]); // the file includes both partitions
+            }
+            if (((sizes[0] | sizes[1]) == 0 && (sizes.Length == 2 || sizes[2] == 0)) ||
+                sizes[0] > long.MaxValue || sizes[1] > long.MaxValue)
                 throw new ArgumentException("Invalid tier capacity");
-            disk |= ssd != 0;
-            plan.Add(key, new [] {ram, ssd});
+            disk |= sizes[1] != 0;
+            plan.Add(key, sizes);
         }
         if (disk ? cache == Guid.Empty || fields[2] != cache.ToString() : fields[2] != "-")
             throw new ArgumentException("Unapproved cache volume");
@@ -160,7 +175,8 @@ internal sealed class Tasks : IDisposable {
         groups.Add(id, group);
         try {
             foreach (var p in plan) group.Add(p.Key, bind(p.Key, cache, p.Value[0], p.Value[1],
-                approval != null && approval.Contains(p.Key.ToString())));
+                approval != null && approval.Contains(p.Key.ToString()),
+                p.Value.Length == 2 ? null : p.Value.Skip(2).ToArray()));
         } catch {
             Stop(id);
             throw;
@@ -184,14 +200,19 @@ internal sealed class Tasks : IDisposable {
             var parts = request.Split(' ');
             if (parts[0] == "start") Start(Number(parts[1]), parts);
             else if (parts[0] == "stop" && parts.Length == 2) Stop(Number(parts[1]));
-            else if (request != "status") throw new ArgumentException("Unknown command");
+            else if (parts[0] == "flush" && parts.Length == 2) {
+                foreach (var member in groups[Number(parts[1])]) {
+                    try { member.Value.Flush(); }
+                    catch (Exception e) { error = error ?? (member.Key + " " + e.Message); }
+                }
+            } else if (request != "status") throw new ArgumentException("Unknown command");
         } catch (Exception e) { error = e.Message; }
         var rows = new List<object>();
         foreach (var g in groups) foreach (var p in g.Value) {
-            ulong[] counters = null;
-            try { counters = p.Value.Status(); }
+            ulong[] counters = null, write = null;
+            try { write = p.Value.WriteBack(); counters = p.Value.Status(); }
             catch (Exception e) { error = error ?? e.Message; }
-            rows.Add(new { id = g.Key, volume = p.Key.ToString(), counters });
+            rows.Add(new { id = g.Key, volume = p.Key.ToString(), counters, write });
         }
         if (authorization != null) return error == null ? json.Serialize(new { rows, local = true })
             : json.Serialize(new { rows, error, local = true });
@@ -212,12 +233,13 @@ internal sealed class Host : ServiceBase {
     const string Name = "PrimoccheReadCache";
     Host(string[] args) {
         ServiceName = Name;
+        CanShutdown = true;
         if (args.Length == 1 && args[0] == "--local") {
             owner = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
             tasks = new Tasks(id => Microsoft.Win32.Registry.GetValue(
                 @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\PrimoccheReadCache\Parameters",
                 id.ToString(CultureInfo.InvariantCulture), null) as string[],
-                (id, cache, ram, ssd, physical) => new Binding(id, cache, ram, ssd, physical));
+                (id, cache, ram, ssd, physical, write) => new Binding(id, cache, ram, ssd, physical, write));
             return;
         }
         owner = new SecurityIdentifier(args[0]);
@@ -271,6 +293,7 @@ internal sealed class Host : ServiceBase {
         stop.Set();
         worker.Join(15000);
     }
+    protected override void OnShutdown() { OnStop(); }
     static void Main(string[] args) {
         if (args.Length == 4 && args[0] == "--provision") {
             Console.WriteLine(Depot.Provision(Guid.ParseExact(args[1], "D"), Guid.ParseExact(args[2], "D"),

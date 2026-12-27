@@ -455,7 +455,10 @@ impl Dashboard {
         };
         let color = if selected {
             0xffffff
-        } else if matches!(status, "异常" | "绑定不符" | "设备不可用" | "L2 故障") {
+        } else if matches!(
+            status,
+            "异常" | "绑定不符" | "设备不可用" | "L2 故障" | "刷回失败"
+        ) {
             0xb23837
         } else {
             MUTED
@@ -541,7 +544,15 @@ impl Dashboard {
                                     capacity(spec.ssd)
                                 )
                             } else {
-                                format!("{} 个卷 · 读缓存", spec.sources.len())
+                                format!(
+                                    "{} 个卷 · {}",
+                                    spec.sources.len(),
+                                    if delay_enabled(spec, None) {
+                                        "易失性延时写"
+                                    } else {
+                                        "写穿"
+                                    }
+                                )
                             }),
                     ),
             );
@@ -573,6 +584,16 @@ impl Dashboard {
                 .enumerate()
                 {
                     if !file_lab && matches!(op, Control(_)) {
+                        if matches!(op, Control(Flush)) && bound && delay {
+                            let owner = owner.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new("刷回整组待写数据").on_click(move |_, _, cx| {
+                                    let _ = owner.update(cx, |v, cx| {
+                                        v.send_service(format!("flush {id}"), cx)
+                                    });
+                                }),
+                            );
+                        }
                         continue;
                     }
                     if matches!(i, 2 | 7 | 10) {
@@ -697,7 +718,7 @@ impl Dashboard {
         let source = if self.file_lab {
             "隔离文件实验"
         } else {
-            "后台读缓存"
+            "卷缓存"
         };
         let mut text = format!("{title}　{source}\r\n");
         for (name, value) in config.iter().chain(&data) {
@@ -882,17 +903,16 @@ impl Dashboard {
                         (Hit, "总命中"),
                         (L1, "L1"),
                         (L2, "L2"),
-                        if self.file_lab {
-                            (Dirty, "脏块")
-                        } else {
-                            (Bypass, "旁路")
-                        },
+                        (Dirty, "脏块"),
+                        (Bypass, "旁路"),
                         if self.file_lab {
                             (Iops, "IOPS")
                         } else {
                             (Source, "回源")
                         },
                     ]
+                    .into_iter()
+                    .filter(|(m, _)| !self.file_lab || !matches!(m, Bypass | Completed))
                     .map(select),
                 ),
             )
@@ -901,13 +921,12 @@ impl Dashboard {
                     [
                         (Reads, "读取"),
                         (Writes, "写入"),
-                        if self.file_lab {
-                            (Flush, "回刷")
-                        } else {
-                            (Completed, "完成写")
-                        },
+                        (Flush, "回刷"),
+                        (Completed, "完成写"),
                         (Fill, "L2 回填"),
                     ]
+                    .into_iter()
+                    .filter(|(m, _)| !self.file_lab || !matches!(m, Bypass | Completed))
                     .map(select),
                 ),
             )
@@ -1058,7 +1077,7 @@ impl Render for Dashboard {
             .bg(rgb(0xffffff))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(tab("后台读缓存", false))
+            .child(tab("卷缓存", false))
             .child(tab("文件实验", true));
         let control = |label: &'static str, op: Op, cx: &mut Context<Self>| {
             button(label, matches!(op, Op::Run))
@@ -1168,7 +1187,7 @@ impl Render for Dashboard {
                 }) {
                     "请重新保存任务以绑定卷标识"
                 } else {
-                    "后台缓存仅限授权测试卷，关闭界面后继续运行"
+                    "已启动的卷缓存任务在关闭界面后继续运行"
                 }
                 .into();
             }
@@ -1235,7 +1254,11 @@ impl Render for Dashboard {
                     .child(if self.file_lab {
                         "隔离文件实验"
                     } else {
-                        "后台读缓存 · 写入直通"
+                        if group.is_some_and(|s| delay_enabled(s, target.1)) {
+                            "卷缓存 · 易失性延时写"
+                        } else {
+                            "卷缓存 · 写穿"
+                        }
                     })
                     .child(
                         button("内核实验", false)
@@ -1430,8 +1453,12 @@ fn service_editor_saves_once_and_cancel_preserves_task(cx: &mut gpui_kit::TestAp
         editor.simulate_resize(size(px(940.), px(570.)));
         editor.update(|w, cx| {
             w.render_frame(cx);
-            assert!(w.try_find("延时写入高级设置").is_none());
             w.click(drive[..2].to_owned(), cx);
+            w.click("启用延时写入", cx);
+            w.click("延时写入高级设置", cx);
+            w.render_frame(cx);
+            w.click("均衡", cx);
+            w.click("一级缓存独立读写空间", cx);
             w.click(finish, cx);
         });
         cx.run_until_parked();
@@ -1443,6 +1470,9 @@ fn service_editor_saves_once_and_cancel_preserves_task(cx: &mut gpui_kit::TestAp
             assert_eq!(view.groups, storage::load().unwrap());
             assert_eq!(view.groups[0].sources, std::slice::from_ref(&drive));
             assert_eq!(view.groups[0].ram, 128);
+            assert_eq!(view.groups[0].seconds, 10);
+            assert_eq!(view.groups[0].ram_read, Some(50));
+            assert_eq!(view.groups[0].mode, WriteMode::Balanced);
         });
     }
     fs::remove_file(dir.join("groups.json")).unwrap();

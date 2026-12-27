@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^C:\\Program Files\\PrimoccheLab-[a-z0-9]{8,16}$')][string]$Root,
     [Parameter(Mandatory)][ValidateSet('probe','mount','baseline','bind','pnptest','verify','svc',
-        'run','stress','provision','reopen','fault','drop','io','detach','powercheck','cycle',
+        'run','stress','writeback','provision','reopen','fault','drop','io','detach','powercheck','cycle',
         'overlap','arm','recover','bench','stale','replug','report','cleanup','wal','random','replay')][string]$Action,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$Sha,
     [ValidateRange(0,99999999)][int]$Seed = 0
@@ -224,6 +224,32 @@ function Send-Request($text,[switch]$RawResponse) {
         if ($data.error) {throw "$text -> $($data.error)"}
         return $data.rows
     } finally {$pipe.Dispose()}
+}
+
+if ($Action -eq 'writeback') {
+    # Only use an already approved, running local group on these two lab VHDXs.
+    $r = Send-Request status -RawResponse
+    if (!$r.local -or $r.error -or $r.rows.Count -ne 2 -or
+        $r.rows[0].id -ne $r.rows[1].id -or $r.rows.volume -notcontains $one.Id -or
+        $r.rows.volume -notcontains $two.Id) {throw 'Expected a local two-volume lab task'}
+    foreach ($row in $r.rows) {
+        if ($row.write.Count -ne 10 -or !$row.write[7] -or $row.write[5]) {throw 'Expected healthy deferred writes'}
+    }
+    $id = $r.rows[0].id
+    $tag = [guid]::NewGuid()
+    Invoke-Probe stress ($one.Path + "concurrent-$tag.bin")
+    Invoke-Probe overlap ($two.Path + "race-$tag.tmp")
+    Invoke-Probe partial ($one.Path + "partial-$tag.bin")
+    $after = @(Send-Request "flush $id")
+    foreach ($v in $one,$two) {
+        $prior = ($r.rows | Where-Object volume -EQ $v.Id).write
+        $w = ($after | Where-Object volume -EQ $v.Id).write
+        if ($w.Count -ne 10 -or $w[2] -or $w[3] -le $prior[3] -or $w[3] -ne $w[4] -or $w[5] -or $w[6]) {
+            throw "Check deferred counters $w"
+        }
+        "Verified $($v.Path) accepted=$($w[3]) drained=$($w[4]) L2=$($w[9])"
+    }
+    return
 }
 
 $command = '"{0}" {1} {2} {3} {4}' -f $exe,([Security.Principal.WindowsIdentity]::GetCurrent().User.Value),$tier.Id,$one.Id,$two.Id

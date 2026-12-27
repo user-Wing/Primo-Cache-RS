@@ -7,6 +7,7 @@
 #include "coherence.h"
 #include "tiers.h"
 #include "topology.h"
+#include "write_queue.h"
 
 #define TAG 'cCrP'
 #define CONTROL(n) CTL_CODE(FILE_DEVICE_UNKNOWN, n, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -16,6 +17,8 @@
 #define DATA_VOLUME CONTROL(0x904)
 #define DATA_PERSIST CONTROL(0x905)
 #define WRITE_STATS CONTROL(0x906)
+#define BACK_STATS CONTROL(0x909)
+#define DRAIN CONTROL(0x90a)
 #ifdef PRIMO_JOURNAL_LAB
 #define JOURNAL CONTROL(0x907)
 #endif
@@ -25,6 +28,25 @@ typedef struct {
 } WRITE_COUNTERS;
 
 typedef struct { ULONGLONG Handle, Bytes, L1Bytes; } CONFIG_INPUT;
+typedef struct {
+    CONFIG_INPUT Read;
+    ULONGLONG Ram, File, Seconds, Mode, Flags, BlockKiB;
+} BACK_INPUT;
+typedef struct {
+    LONG64 Ram, File, Dirty, Accepted, Drained, Failures, Error, Seconds, Mode, FileWrites;
+} BACK_COUNTERS;
+typedef struct {
+    WRITE_FIFO Queue;
+    PDEVICE_OBJECT Device;
+    PUCHAR Ram, Scratch;
+    LONG64 Limit;
+    HANDLE Thread;
+    KEVENT Wake, Done;
+    LIST_ENTRY Pending, Marker;
+    BOOLEAN Stop, Quit, Busy;
+    NTSTATUS Result;
+    BACK_COUNTERS Stats;
+} WRITER;
 typedef struct {
     LONG64 Bytes, Hits, Misses, Bypasses, L1Bytes, L1Hits, L2Faulted;
     LONG64 ReadBytes, L1ReadBytes, L2ReadBytes, BypassBytes, WriteBytes, WrittenBytes, L2FillBytes;
@@ -58,6 +80,10 @@ typedef struct {
     MEMORY_SLOT *Memory;
     PUCHAR Prior;
     READ_LANE Lane[LANES];
+    KSPIN_LOCK Lock;
+    WRITER *Writer;
+    volatile LONG Paused;
+    ULONG Granule;
 } DEVICE;
 
 static volatile LONG64 Reserved;  // One nonpaged cache budget across all volumes.
@@ -71,6 +97,9 @@ static DRIVER_DISPATCH Dispatch;
 static DRIVER_UNLOAD Unload;
 static IO_COMPLETION_ROUTINE Forwarded;
 static IO_WORKITEM_ROUTINE ReadWorker;
+static NTSTATUS Pass(PDEVICE_OBJECT device, PIRP irp);
+static NTSTATUS StartWriter(PDEVICE_OBJECT device, BACK_INPUT *in, LONG64 limit);
+static NTSTATUS SyncWriter(DEVICE *d, BOOLEAN stop, BOOLEAN removed);
 
 static NTSTATUS Finish(DEVICE *d, PIRP irp, NTSTATUS status, ULONG_PTR length)
 {
@@ -238,14 +267,21 @@ static BOOLEAN AllowedSource(DEVICE *d, BOOLEAN dataVolume, ULONG *number)
 #endif
 }
 
-static NTSTATUS Configure(DEVICE *d, CONFIG_INPUT *in, ULONG code)
+static NTSTATUS Configure(PDEVICE_OBJECT device, BACK_INPUT *config, ULONG code)
 {
+    DEVICE *d = device->DeviceExtension;
+    CONFIG_INPUT *in = &config->Read;
+    BOOLEAN back = !!(config->Ram || config->File);
     BOOLEAN persist = code == PERSIST || code == DATA_PERSIST;
     BOOLEAN dataVolume = code == DATA_VOLUME || code == DATA_PERSIST;
     PEPROCESS owner = PsGetCurrentProcess();
     if (d->Owner && d->Owner != owner) return STATUS_ACCESS_DENIED;
     if (!!in->Bytes != !!in->Handle || (persist && !in->Bytes)) return STATUS_INVALID_PARAMETER;
-    if (!in->Bytes && !in->L1Bytes) {
+    if (config->BlockKiB != 4 && config->BlockKiB != 64 && config->BlockKiB != 1024)
+        return STATUS_INVALID_PARAMETER;
+    if (!in->Bytes && !in->L1Bytes && !back) {
+        NTSTATUS status = SyncWriter(d, TRUE, FALSE);
+        if (!NT_SUCCESS(status)) return status;
         Reset(d);
         return STATUS_SUCCESS;
     }
@@ -258,8 +294,20 @@ static NTSTATUS Configure(DEVICE *d, CONFIG_INPUT *in, ULONG code)
     for (PPHYSICAL_MEMORY_RANGE p = ranges; p->NumberOfBytes.QuadPart; ++p)
         physical += (ULONGLONG)p->NumberOfBytes.QuadPart;
     ExFreePool(ranges);
-    if (!FitsMemory(in->L1Bytes, in->Bytes, physical)) return STATUS_INVALID_PARAMETER;
-    LONG64 charge = CacheCharge(in->L1Bytes, in->Bytes) + (persist ? MAX_READ : 0);
+    GET_LENGTH_INFORMATION volume = {0};
+    if (back && (config->Ram > physical / 16 || config->File > in->Bytes ||
+        config->Ram % BLOCK || config->File % BLOCK || (persist && config->File) ||
+        !config->Seconds || config->Seconds > 86400 || config->Mode > 4 || config->Flags > 3 ||
+        (config->Ram + config->File) / BLOCK > MAXLONG ||
+        !(device->Flags & DO_DIRECT_IO) || d->Paused ||
+        !QueryTopology(d->Lower, IOCTL_DISK_GET_LENGTH_INFO, &volume, sizeof(volume)) ||
+        volume.Length.QuadPart <= 0)) return STATUS_INVALID_PARAMETER;
+    ULONGLONG ram = in->L1Bytes + config->Ram;
+    if (ram < in->L1Bytes || !FitsMemory(ram, in->Bytes, physical)) return STATUS_INVALID_PARAMETER;
+    ULONGLONG file = in->Bytes - config->File;
+    LONG64 charge = CacheCharge(in->L1Bytes, file) + (persist ? MAX_READ : 0);
+    if (back) charge += sizeof(WRITER) + config->Ram + (config->File ? MAX_READ : 0)
+        + (config->Ram + config->File) / BLOCK * sizeof(WRITE_RECORD);
     if (!Reserve(&Reserved, charge, (LONG64)(physical / 16))) return STATUS_INSUFFICIENT_RESOURCES;
     d->Charge = charge;
 
@@ -279,13 +327,13 @@ static NTSTATUS Configure(DEVICE *d, CONFIG_INPUT *in, ULONG code)
         Reset(d);
         return STATUS_INVALID_DEVICE_REQUEST;
     }
-    if (in->Bytes) {
-        d->Slots = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(SLOT) * (in->Bytes / BLOCK), TAG);
+    if (file) {
+        d->Slots = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(SLOT) * (file / BLOCK), TAG);
     }
     if (in->L1Bytes)
         d->Memory = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(MEMORY_SLOT) * (in->L1Bytes / BLOCK), TAG);
     if (persist) d->Prior = ExAllocatePool2(POOL_FLAG_NON_PAGED, MAX_READ, TAG);
-    if ((in->Bytes && !d->Slots) || (in->L1Bytes && !d->Memory) || (persist && !d->Prior)) {
+    if ((file && !d->Slots) || (in->L1Bytes && !d->Memory) || (persist && !d->Prior)) {
         Reset(d);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
@@ -302,10 +350,16 @@ static NTSTATUS Configure(DEVICE *d, CONFIG_INPUT *in, ULONG code)
     }
     ObReferenceObject(owner);
     d->Owner = owner;
+    d->Granule = (ULONG)config->BlockKiB * 1024;
     InterlockedIncrement64(&d->State.Epoch);
-    InterlockedExchange64(&d->Stats.Bytes, (LONG64)in->Bytes);
+    InterlockedExchange64(&d->Stats.Bytes, (LONG64)file);
     InterlockedExchange64(&d->Stats.L1Bytes, (LONG64)in->L1Bytes);
     InterlockedExchange64(&d->Stats.Persistent, persist);
+    if (back) {
+        NTSTATUS status = StartWriter(device, config, volume.Length.QuadPart);
+        if (!NT_SUCCESS(status)) Reset(d);
+        return status;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -338,6 +392,7 @@ static BOOLEAN Transfer(DEVICE *d, LONG64 key, ULONG count, BOOLEAN write, PUCHA
 }
 
 #include "l2.h"
+#include "write_back.h"
 
 static VOID ReadWorker(PDEVICE_OBJECT device, PVOID context)
 {
@@ -402,7 +457,7 @@ aborted:
     status = irp->Cancel ? STATUS_CANCELLED : STATUS_DEVICE_NOT_READY;
     length = 0;
 done:
-    if (exiting && InterlockedCompareExchange(&d->Users, -1, 1) == 1) {
+    if (exiting && !d->Writer && InterlockedCompareExchange(&d->Users, -1, 1) == 1) {
         Reset(d);
         InterlockedExchange(&d->Users, 1);
     }
@@ -423,7 +478,10 @@ static BOOLEAN CachedRead(DEVICE *d, PIRP irp, PIO_STACK_LOCATION s, NTSTATUS *r
         !EnterShared(&d->Users)) return FALSE;
 
     LONG64 epoch = d->State.Epoch;
-    if (!d->Owner || !Current(&d->State, epoch)) goto bypass;
+    // A read admitted just before a writer may only reach this point after
+    // staging. It must not publish an old lower-device value in the new epoch.
+    if (!d->Owner || (!d->Memory && !d->Slots) || (d->Writer && d->Writer->Stats.Dirty) ||
+        !Current(&d->State, epoch)) goto bypass;
     PUCHAR data = MmGetSystemAddressForMdlSafe(irp->MdlAddress, NormalPagePriority | MdlMappingNoExecute);
     if (!data) goto bypass;
     if (d->Memory && PsGetProcessExitStatus(d->Owner) == STATUS_PENDING && EnterShared(&d->MemoryGate)) {
@@ -460,8 +518,10 @@ bypass:
 #include "wal_io.h"
 #endif
 
-static NTSTATUS Control(DEVICE *d, PIRP irp, PIO_STACK_LOCATION s)
+static NTSTATUS Control(PDEVICE_OBJECT device, PIRP irp, PIO_STACK_LOCATION s)
 {
+    DEVICE *d = device->DeviceExtension;
+    ULONG input = s->Parameters.DeviceIoControl.InputBufferLength;
     const ULONG code = s->Parameters.DeviceIoControl.IoControlCode;
     PVOID buffer = irp->AssociatedIrp.SystemBuffer;
     if (KeGetCurrentIrql() != PASSIVE_LEVEL || irp->RequestorMode != UserMode ||
@@ -471,7 +531,8 @@ static NTSTATUS Control(DEVICE *d, PIRP irp, PIO_STACK_LOCATION s)
     SeCaptureSubjectContext(&subject);
     PACCESS_TOKEN token = SeQuerySubjectContextToken(&subject);
     BOOLEAN admin = SeTokenIsAdmin(token);
-    if (admin && (code == PERSIST || code == DATA_VOLUME || code == DATA_PERSIST)) {
+    if (admin && (code == PERSIST || code == DATA_VOLUME || code == DATA_PERSIST ||
+        input == sizeof(BACK_INPUT) || code == DRAIN)) {
         PTOKEN_USER user = NULL;
         admin = NT_SUCCESS(SeQueryInformationToken(token, TokenUser, (PVOID *)&user))
             && RtlEqualSid(user->User.Sid, SeExports->SeLocalSystemSid);
@@ -481,10 +542,22 @@ static NTSTATUS Control(DEVICE *d, PIRP irp, PIO_STACK_LOCATION s)
     if (!admin) return Finish(d, irp, STATUS_ACCESS_DENIED, 0);
 
     if (InterlockedCompareExchange(&d->Users, -1, 0)) return Finish(d, irp, STATUS_DEVICE_BUSY, 0);
-    if (d->Owner && PsGetProcessExitStatus(d->Owner) != STATUS_PENDING) Reset(d);
     NTSTATUS status = STATUS_SUCCESS;
     ULONG_PTR length = 0;
-    if (code == WRITE_STATS) {
+    if (d->Owner && PsGetProcessExitStatus(d->Owner) != STATUS_PENDING &&
+        NT_SUCCESS(SyncWriter(d, TRUE, FALSE))) Reset(d);
+    if (code == DRAIN) {
+        status = d->Owner == PsGetCurrentProcess() ? SyncWriter(d, FALSE, FALSE) : STATUS_ACCESS_DENIED;
+    } else if (code == BACK_STATS) {
+        if (!d->State.Started) status = STATUS_DEVICE_NOT_READY;
+        else if (s->Parameters.DeviceIoControl.OutputBufferLength < sizeof(BACK_COUNTERS))
+            status = STATUS_BUFFER_TOO_SMALL;
+        else {
+            length = sizeof(BACK_COUNTERS);
+            if (d->Writer) RtlCopyMemory(buffer, &d->Writer->Stats, length);
+            else RtlZeroMemory(buffer, length);
+        }
+    } else if (code == WRITE_STATS) {
         if (!d->State.Started) status = STATUS_DEVICE_NOT_READY;
         else if (s->Parameters.DeviceIoControl.OutputBufferLength < sizeof(WRITE_COUNTERS))
             status = STATUS_BUFFER_TOO_SMALL;
@@ -511,10 +584,16 @@ static NTSTATUS Control(DEVICE *d, PIRP irp, PIO_STACK_LOCATION s)
                 : (size >= (ULONG)FIELD_OFFSET(COUNTERS, ReadBytes) ? (ULONG)FIELD_OFFSET(COUNTERS, ReadBytes) : legacy);
             RtlCopyMemory(buffer, &d->Stats, length);
         }
-    } else if (s->Parameters.DeviceIoControl.InputBufferLength != sizeof(CONFIG_INPUT)) {
+    } else if (input != sizeof(CONFIG_INPUT) && input != sizeof(BACK_INPUT)) {
         status = STATUS_INVALID_PARAMETER;
     } else {
-        status = Configure(d, buffer, code);
+        BACK_INPUT config = {0};
+        config.BlockKiB = 4;
+        RtlCopyMemory(&config, buffer, input);
+        if (input == sizeof(BACK_INPUT) && !config.Ram && !config.File &&
+            (config.Seconds || config.Mode || config.Flags || (!config.Read.Bytes && !config.Read.L1Bytes)))
+            status = STATUS_INVALID_PARAMETER;
+        else status = Configure(device, &config, code);
     }
     InterlockedExchange(&d->Users, 0);
     return Finish(d, irp, status, length);
@@ -557,6 +636,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
                 return Finish(d, irp, STATUS_INSUFFICIENT_RESOURCES, 0);
             if (NT_SUCCESS(irp->IoStatus.Status)) {
                 Online(&d->State, 1);
+                InterlockedExchange(&d->Paused, 0);
             }
             return Finish(d, irp, irp->IoStatus.Status, irp->IoStatus.Information);
         case IRP_MN_DEVICE_USAGE_NOTIFICATION:
@@ -572,6 +652,7 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         case IRP_MN_REMOVE_DEVICE:
             Online(&d->State, 0);
             IoReleaseRemoveLockAndWait(&d->Remove, irp);
+            SyncWriter(d, TRUE, TRUE);
             Reset(d);
             for (ULONG i = 0; i < LANES; ++i) IoFreeWorkItem(d->Lane[i].Work);
             IoSkipCurrentIrpStackLocation(irp);
@@ -585,11 +666,22 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
     if (major == IRP_MJ_DEVICE_CONTROL) {
         ULONG code = s->Parameters.DeviceIoControl.IoControlCode;
 #ifdef PRIMO_JOURNAL_LAB
-        if (code == JOURNAL) return Control(d, irp, s);
+        if (code == JOURNAL) return Control(device, irp, s);
 #endif
         if (code == CONFIG || code == STATS || code == PERSIST || code == WRITE_STATS ||
-            code == DATA_VOLUME || code == DATA_PERSIST) return Control(d, irp, s);
+            code == DATA_VOLUME || code == DATA_PERSIST || code == BACK_STATS || code == DRAIN)
+            return Control(device, irp, s);
     }
+    if (QueueRequest(d, irp, s)) return STATUS_PENDING;
+    return Pass(device, irp);
+}
+
+static NTSTATUS Pass(PDEVICE_OBJECT device, PIRP irp)
+{
+    DEVICE *d = device->DeviceExtension;
+    PIO_STACK_LOCATION s = IoGetCurrentIrpStackLocation(irp);
+    UCHAR major = s->MajorFunction;
+    NTSTATUS status;
     if (major == IRP_MJ_READ) {
         InterlockedExchangeAdd64(&d->Stats.ReadBytes, s->Parameters.Read.Length);
         if (!(s->Flags & (SL_KEY_SPECIFIED | SL_OVERRIDE_VERIFY_VOLUME | SL_BYPASS_IO)) &&
@@ -609,8 +701,8 @@ static NTSTATUS Dispatch(PDEVICE_OBJECT device, PIRP irp)
         InterlockedExchangeAdd64(&d->Stats.WriteBytes, s->Parameters.Write.Length);
     }
     if (major == IRP_MJ_WRITE && EnterShared(&d->Users)) {
-        BeginWrite(&d->State, d->Memory, d->Stats.L1Bytes / BLOCK, d->Slots, d->Stats.Bytes / BLOCK,
-            s->Parameters.Write.ByteOffset.QuadPart, s->Parameters.Write.Length);
+        BeginBlockWrite(&d->State, d->Memory, d->Stats.L1Bytes / BLOCK, d->Slots, d->Stats.Bytes / BLOCK,
+            s->Parameters.Write.ByteOffset.QuadPart, s->Parameters.Write.Length, d->Granule);
         InterlockedDecrement(&d->Users);
     } else if (fence) {
         BeginChange(&d->State);
@@ -628,6 +720,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT driver, PDEVICE_OBJECT pdo)
     if (!NT_SUCCESS(status)) return status;
     DEVICE *d = device->DeviceExtension;
     d->Pdo = pdo;
+    KeInitializeSpinLock(&d->Lock);
     IoInitializeRemoveLock(&d->Remove, TAG, 0, 0);
     for (ULONG i = 0; i < LANES; ++i) {
         d->Lane[i].Work = IoAllocateWorkItem(device);

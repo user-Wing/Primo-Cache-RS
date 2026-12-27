@@ -50,12 +50,25 @@ public static class PrimoLabV3 {
         ConfigureRead(volume, file, bytes, ram, false, false);
     }
     public static void ConfigureRead(SafeFileHandle volume, SafeFileHandle file, ulong bytes, ulong ram,
-        bool persistent, bool dataVolume) {
+        bool persistent, bool dataVolume, ulong[] write = null) {
         var input = new ulong[] { bytes == 0 ? 0 : (ulong)file.DangerousGetHandle().ToInt64(), bytes, ram };
+        if (write != null) {
+            if (write.Length != 6) throw new ArgumentException("Expected L1,L2,seconds,mode,flags,block");
+            Array.Resize(ref input, 9);
+            write.CopyTo(input, 3);
+        }
         uint code = dataVolume ? (persistent ? 0x22e414u : 0x22e410u)
                                : (persistent ? 0x22e40cu : 0x22e404u);
         Control(volume, code, input, null);
         GC.KeepAlive(file);
+    }
+    public static ulong[] WriteBack(SafeFileHandle volume) {
+        var stats = new ulong[10];
+        if (Control(volume, 0x22e424, null, stats) != 80) throw new InvalidOperationException("Unexpected write stats");
+        return stats;
+    }
+    public static void Flush(SafeFileHandle volume) {
+        Control(volume, 0x22e428, null, null);
     }
     public static ulong[] Status(SafeFileHandle volume) {
         var stats = new ulong[16];
