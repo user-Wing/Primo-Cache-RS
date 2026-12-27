@@ -1,0 +1,13 @@
+trial,phase,removed,ack_batches,recovered_batches,dirty_bytes,final_bytes,win32_error
+1,disconnect,source,39,39,10223616,20447232,21
+2,disconnect,cache,25,25,6553600,13107200,21
+3,draining,source,448,448,117440512,234881024,21
+4,draining,cache,448,448,117440512,234881024,21
+5,disconnect,source,26,26,6815744,13631488,21
+6,disconnect,cache,23,23,6029312,12058624,21
+7,disconnect,source,25,25,6553600,13107200,21
+8,disconnect,cache,24,24,6291456,12582912,21
+9,draining,source,448,448,117440512,234881024,21
+10,draining,cache,448,448,117440512,234881024,21
+11,disconnect,source,27,27,7077888,14155776,21
+12,disconnect,cache,37,37,9699328,19398656,21

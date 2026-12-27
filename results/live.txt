@@ -1,0 +1,16 @@
+Scratch files only. Enter cache MiB (0=off, 1..953), or quit.
+capacity_bytes=16777216
+cold         hits=  0/4096 total_ms=718.76 p50_us=153.9 p95_us=216.6 p99_us=278.2
+repeat       hits=4096/4096 total_ms=53.53 p50_us=11.5 p95_us=16.8 p99_us=28.2
+capacity_bytes=67108864
+cold         hits=  0/4096 total_ms=670.15 p50_us=157.9 p95_us=208.8 p99_us=238.1
+repeat       hits=4096/4096 total_ms=49.50 p50_us=11.5 p95_us=14.8 p99_us=25.4
+capacity_bytes=8388608
+cold         hits=  0/4096 total_ms=631.16 p50_us=144.6 p95_us=201.9 p99_us=241.7
+repeat       hits=  0/4096 total_ms=638.71 p50_us=149.6 p95_us=201.8 p99_us=249.5
+capacity_bytes=0
+cold         hits=  0/4096 total_ms=570.26 p50_us=135.6 p95_us=179.5 p99_us=208.9
+repeat       hits=  0/4096 total_ms=580.43 p50_us=135.4 p95_us=183.7 p99_us=205.8
+capacity_bytes=33554432
+cold         hits=  0/4096 total_ms=695.54 p50_us=157.2 p95_us=212.7 p99_us=254.0
+repeat       hits=4096/4096 total_ms=49.99 p50_us=11.5 p95_us=15.7 p99_us=27.6

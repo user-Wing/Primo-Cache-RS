@@ -1,0 +1,25 @@
+Temporary driver PrimoccheVhd_7c738424a174
+[SC] CreateService SUCCESS
+Instance property cleared
+SERVICE_NAME: PrimoccheVhd_7c738424a174
+        STATE              : 4  RUNNING
+        WIN32_EXIT_CODE    : 0  (0x0)
+Buffered SHA256 OK: L1=4096 misses=0 bypass=0
+4 writers, 16384 overwrites, 49152 checked reads, final image OK
+Same block: 1024 races, 2048 post-write reads OK
+Owner killed: L1/L2 released on next query, cache file gone, source verified
+L2 detach: 256 hits before, 513 misses after, fault latched, file verified
+Removed D:\primocche-cache-PrimoccheVhd_7c738424a174.vhdx
+GPUI session PrimoccheVhd_7c738424a174 -> l1
+GPUI session PrimoccheVhd_7c738424a174 -> pass
+GPUI session PrimoccheVhd_7c738424a174 -> l2
+GPUI session PrimoccheVhd_7c738424a174 -> both
+GPUI session PrimoccheVhd_7c738424a174 -> l1
+Remounted without filter, both 16 MiB files verified
+Removed target\primocche-test-PrimoccheVhd_7c738424a174.vhdx
+SERVICE_NAME: PrimoccheVhd_7c738424a174
+        STATE              : 1  STOPPED
+        WIN32_EXIT_CODE    : 31  (0x1f)
+[SC] DeleteService SUCCESS
+[SC] EnumQueryServicesStatus:OpenService FAILED 1060:
+Temporary SYS removed

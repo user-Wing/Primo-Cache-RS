@@ -1,0 +1,12 @@
+首个对外版本为 1.0，对应 Cargo 版本 1.0.0。
+
+1. 在仓库根目录执行 pwsh -NoProfile -File tools/dist.ps1。
+   刷新 dist/primocache-rs 中的最新版构建和 SHA256SUMS.txt。
+   保留 data 里的配置、预取记录和其他用户文件。构建前先退出程序。
+2. 打开 dist/primocache-rs/primocache-rs.exe 复查界面。
+   如果修改过代码，重新执行第一步并复查。
+3. 复查通过后才手动执行 pwsh -NoProfile -File tools/dist.ps1 -Archive。
+   校验已复查的构建，按清单生成 dist/X.X.7z，首版为 dist/1.0.7z。
+   不重新编译，不收录用户数据、测试驱动或证书，不覆盖已有压缩包。
+
+默认构建和上传源码均不打包，不创建标签或 GitHub Release。

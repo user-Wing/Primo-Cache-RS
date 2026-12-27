@@ -1,0 +1,6 @@
+/target/
+/ui/target/
+/dist/*
+!/dist/规则.txt
+!/dist/使用说明.txt
+/*.7z

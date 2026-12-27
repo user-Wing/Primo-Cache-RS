@@ -1,0 +1,38 @@
+source="F:\\" cache="D:\\" temporary files only, 256 MiB + 2 MiB
+round=1
+direct       hits=  0/512 total_ms=2351.11 p50_us=4675.5 p95_us=10995.8 p99_us=12020.2
+cold         hits=  0/512 total_ms=101.91 p50_us=181.9 p95_us=254.1 p99_us=640.2
+warm         hits=512/512 total_ms=4.94 p50_us=9.2 p95_us=10.2 p99_us=23.3
+direct-again hits=  0/512 total_ms=83.16 p50_us=163.6 p95_us=201.3 p99_us=248.9
+2x-direct    hits=  0/1024 total_ms=1561.89 p50_us=190.5 p95_us=8956.5 p99_us=11371.0
+2x-cache     hits=512/1024 total_ms=1404.09 p50_us=51.1 p95_us=8565.1 p99_us=11570.5
+5x-direct    hits=  0/2560 total_ms=4610.02 p50_us=231.8 p95_us=9127.4 p99_us=11219.9
+5x-cache     hits=2048/2560 total_ms=1521.15 p50_us=12.7 p95_us=6053.4 p99_us=10186.8
+round=2
+direct       hits=  0/512 total_ms=1380.84 p50_us=304.3 p95_us=10099.1 p99_us=11868.3
+cold         hits=  0/512 total_ms=923.56 p50_us=251.1 p95_us=8832.7 p99_us=11080.5
+warm         hits=512/512 total_ms=5.70 p50_us=9.6 p95_us=14.5 p99_us=21.7
+direct-again hits=  0/512 total_ms=816.52 p50_us=216.5 p95_us=9085.4 p99_us=11505.1
+2x-cache     hits=512/1024 total_ms=1370.29 p50_us=47.9 p95_us=8704.3 p99_us=11575.9
+2x-direct    hits=  0/1024 total_ms=2392.50 p50_us=266.3 p95_us=9861.8 p99_us=11461.8
+5x-cache     hits=2048/2560 total_ms=1461.75 p50_us=9.3 p95_us=5260.5 p99_us=10240.0
+5x-direct    hits=  0/2560 total_ms=5345.90 p50_us=250.0 p95_us=10059.3 p99_us=11828.1
+round=3
+direct       hits=  0/512 total_ms=1456.72 p50_us=298.0 p95_us=9963.0 p99_us=11426.8
+cold         hits=  0/512 total_ms=1121.12 p50_us=272.0 p95_us=9786.0 p99_us=11398.1
+warm         hits=512/512 total_ms=5.76 p50_us=9.6 p95_us=14.7 p99_us=23.7
+direct-again hits=  0/512 total_ms=446.50 p50_us=197.6 p95_us=6575.4 p99_us=9698.2
+2x-direct    hits=  0/1024 total_ms=2372.36 p50_us=266.6 p95_us=9762.5 p99_us=11357.4
+2x-cache     hits=512/1024 total_ms=1309.34 p50_us=29.8 p95_us=8603.4 p99_us=11421.7
+5x-direct    hits=  0/2560 total_ms=5261.17 p50_us=252.2 p95_us=9862.8 p99_us=11977.3
+5x-cache     hits=2048/2560 total_ms=1411.41 p50_us=9.3 p95_us=5727.8 p99_us=10007.6
+round=4
+direct       hits=  0/512 total_ms=1399.97 p50_us=299.0 p95_us=9894.1 p99_us=11664.9
+cold         hits=  0/512 total_ms=1007.63 p50_us=258.2 p95_us=9637.1 p99_us=11158.6
+warm         hits=512/512 total_ms=5.19 p50_us=9.7 p95_us=11.3 p99_us=18.0
+direct-again hits=  0/512 total_ms=837.89 p50_us=224.6 p95_us=8830.5 p99_us=11679.6
+2x-cache     hits=512/1024 total_ms=1675.90 p50_us=65.3 p95_us=9426.6 p99_us=11771.5
+2x-direct    hits=  0/1024 total_ms=2532.58 p50_us=278.2 p95_us=10048.7 p99_us=11746.2
+5x-cache     hits=2048/2560 total_ms=1550.27 p50_us=9.5 p95_us=6127.1 p99_us=10621.6
+5x-direct    hits=  0/2560 total_ms=4368.03 p50_us=216.5 p95_us=9022.8 p99_us=11455.1
+verified all blocks and overwrite invalidation

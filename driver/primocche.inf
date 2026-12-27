@@ -1,0 +1,39 @@
+; Demand-start service only. No device or class filter registration.
+[Version]
+Signature = "$Windows NT$"
+Class = System
+ClassGuid = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider = %Provider%
+DriverVer = 12/26/2026,0.1.0.0
+CatalogFile = primocche.cat
+PnpLockdown = 1
+
+[DefaultInstall.NTamd64]
+CopyFiles = DriverFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = primocche,0,DriverService
+
+[DriverService]
+DisplayName = %ServiceName%
+ServiceType = 1
+StartType = 3
+ErrorControl = 1
+ServiceBinary = %13%\primocche.sys
+
+[DestinationDirs]
+DriverFiles = 13
+
+[DriverFiles]
+primocche.sys
+
+[SourceDisksNames]
+1 = %MediaName%
+
+[SourceDisksFiles]
+primocche.sys = 1
+
+[Strings]
+Provider = "primocche-rs"
+ServiceName = "Primocche experimental volume filter"
+MediaName = "Primocche x64 driver"
