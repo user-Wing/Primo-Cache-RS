@@ -193,7 +193,9 @@ impl Dashboard {
                 .px(px(9.))
                 .when(!can_toggle, |b| b.opacity(0.5).cursor_default())
                 .when(can_toggle, |b| {
-                    b.on_click(cx.listener(move |v, _, _, cx| v.toggle_service(id, cx)))
+                    b.on_click(
+                        cx.listener(move |v, _, window, cx| v.toggle_service(id, window, cx)),
+                    )
                 })
                 .tooltip(move |w, cx| Tooltip::new(hint).build(w, cx))
                 .test_support(),

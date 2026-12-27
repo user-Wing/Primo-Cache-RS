@@ -1,13 +1,13 @@
 # PrimoCache-RS 1.0 · Windows 分层缓存实验
 
-**预览版**　[GPUI 主界面](ui/README.md)可直接连接已部署的[后台读缓存服务](driver/README.md)，按任务或单卷查看实际容量、命中、回源、写入和趋势。文件实验支持逐卷配置、五种缓写模式、读写比例和九种趋势图。需要 Windows x64、PowerShell 7.2+、Rust MSVC 工具链、Visual Studio C++ 构建工具及 .NET Framework 4.x。首次构建需下载依赖。
+**预览版**　[GPUI 主界面](ui/README.md)支持在 Windows 测试模式中安装[后台读缓存服务](driver/README.md#测试模式本地安装)，按任务或单卷查看实际容量、命中、回源、写入和趋势。新建和修改任务使用独立窗口。文件实验支持逐卷配置、五种缓写模式、读写比例和九种趋势图。构建需要 Windows x64、PowerShell 7.2+、Rust MSVC 工具链、Visual Studio C++ 构建工具、Windows SDK 10.0.26100.0 及 .NET Framework 4.x。首次构建需下载依赖。
 
 ```powershell
 pwsh -NoProfile -File tools/dist.ps1
 .\dist\primocache-rs\primocache-rs.exe
 ```
 
-[构建脚本](tools/dist.ps1)只更新最新版程序和清单，保留程序旁的 `data` 及其他用户文件。不会注册服务、安装驱动或自动打包。复查通过后，才按[发布流程](dist/规则.txt)手动归档。
+[构建脚本](tools/dist.ps1)生成带管理员清单的主程序、服务和本地测试签名驱动，保留程序旁的 `data` 及其他用户文件。构建本身不会安装服务或驱动。需要后台缓存时，在“后台读缓存”左下角点击“安装服务”。安装后新建任务，核对数据卷，关闭正在使用该卷的程序后启动。首次绑定会重启所选卷设备。原版 PrimoCache 驱动运行时拒绝绑定。仅限已备份的测试数据。复查后按[发布流程](dist/规则.txt)手动归档，测试 SYS 不随归档分发。
 
 **使用边界**　后台写入直通。普通文件实验的缓写有丢失风险。[三轮虚拟掉电](results/journal-lab.md)验证了专用文件的内核日志、Rust 双头日志和双盘分流，未测试物理断电。生产卷没有透明缓写保护。已有实验数据请先查看[旧日志迁移说明](results/recovery.md#旧日志迁移)。
 
@@ -15,7 +15,7 @@ pwsh -NoProfile -File tools/dist.ps1
 
 **早期版本实测**　[F 盘实机插拔回读和异常退出](results/remount.md)、[关闭原有缓存后的顺序及随机读写对照](results/off.md)和[内存分层测速](results/layers.md)。旧版实验驱动曾在本机测试模式下加载，并在[临时 VHDX 的磁盘设备栈](results/kernel-vhd.md)验证 L1、L2、两级命中、覆盖写失效、损坏回源和重挂回读。尚未取得微软发布签名。[NTFS 实测](results/kernel-ntfs.md)已验证独立文件程序和预热后 PowerShell 读取能透明命中内核 L1。
 
-**默认内核驱动限定为非系统虚拟数据卷的读缓存。** 频繁重读的小块有机会省去机械寻道。首次读取、一次性视频转码、备份和连续拷贝通常很难受益。若热点只有几个可以迁移的目录，直接把它们放到 SSD 是成本更低的办法。需要保持现有路径、让多个应用透明受益时，才值得开发块缓存。
+**单独运行 `driver/build.ps1` 默认只支持虚拟盘。`tools/dist.ps1` 使用 `-DataVolume` 构建，包含受限的物理数据卷支持，目前仅在 [VHDX 上验收](results/hyper-v.md#测试模式安装和独立配置窗口)。** 频繁重读的小块有机会省去机械寻道。首次读取、一次性视频转码、备份和连续拷贝通常很难受益。若热点只有几个可以迁移的目录，直接把它们放到 SSD 是成本更低的办法。需要保持现有路径、让多个应用透明受益时，才值得开发块缓存。
 
 | 目标 | 可行性和当前进度 |
 | --- | --- |

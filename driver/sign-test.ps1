@@ -1,10 +1,11 @@
 # Offline lab signing only. Never import a trust anchor or install the driver.
 [CmdletBinding()]
-param([switch]$JournalLab)
+param([switch]$JournalLab, [switch]$DataVolume)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $target = Join-Path $root 'target'
-$inputDir = Join-Path $target $(if ($JournalLab) {'driver-journal'} else {'driver'})
+if ($DataVolume -and $JournalLab) {throw 'Journal lab is restricted to virtual disks'}
+$inputDir = Join-Path $target $(if ($JournalLab) {'driver-journal'} elseif ($DataVolume) {'driver-data'} else {'driver'})
 $version = '10.0.26100.0'
 $sdk = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
 $sign = Join-Path $sdk "bin\$version\x64\signtool.exe"

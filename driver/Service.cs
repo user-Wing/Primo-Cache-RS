@@ -102,7 +102,8 @@ internal sealed class Binding : IBinding {
 internal sealed class Tasks : IDisposable {
     readonly HashSet<Guid> allowed = new HashSet<Guid>();
     readonly Guid depot;
-    readonly Func<Guid,ulong,ulong,IBinding> bind;
+    readonly Func<ulong,string[]> authorization;
+    readonly Func<Guid,Guid,ulong,ulong,bool,IBinding> bind;
     readonly Dictionary<ulong,Dictionary<Guid,IBinding>> groups =
         new Dictionary<ulong,Dictionary<Guid,IBinding>>();
     readonly JavaScriptSerializer json = new JavaScriptSerializer();
@@ -114,20 +115,37 @@ internal sealed class Tasks : IDisposable {
             Guid id = Guid.ParseExact(v, "D");
             if (id == Guid.Empty || id == depot || !allowed.Add(id)) throw new ArgumentException("Volume conflict");
         }
-        bind = factory ?? ((id, ram, ssd) => new Binding(id, depot, ram, ssd, dataVolume));
+        bind = (id, cache, ram, ssd, _) => factory != null ? factory(id, ram, ssd)
+            : new Binding(id, cache, ram, ssd, dataVolume);
+    }
+
+    // A local installation starts empty. The elevated manager approves an exact
+    // task and identifies which volumes require the stricter physical path.
+    public Tasks(Func<ulong,string[]> readPlan, Func<Guid,Guid,ulong,ulong,bool,IBinding> factory) {
+        authorization = readPlan;
+        bind = factory;
     }
 
     static ulong Number(string s) { return ulong.Parse(s, NumberStyles.None, CultureInfo.InvariantCulture); }
     void Start(ulong id, string[] fields) {
         if (fields.Length < 4 || fields.Length > 19 || groups.ContainsKey(id))
             throw new ArgumentException("Invalid or duplicate task");
+        var cache = depot;
+        string[] approval = null;
+        if (authorization != null) {
+            approval = authorization(id);
+            if (approval == null || approval.Length == 0 || approval[0] != string.Join(" ",fields))
+                throw new ArgumentException("Task not approved by the local administrator");
+            cache = fields[2] == "-" ? Guid.Empty : Guid.ParseExact(fields[2], "D");
+        }
         var plan = new Dictionary<Guid,ulong[]>();
         bool disk = false;
         foreach (var part in fields.Skip(3)) {
             var values = part.Split(',');
             if (values.Length != 3) throw new ArgumentException("Expected GUID,L1,L2");
             var key = Guid.ParseExact(values[0], "D");
-            if (!allowed.Contains(key) || groups.Values.Any(g => g.ContainsKey(key)))
+            if (key == Guid.Empty || key == cache || (approval == null && !allowed.Contains(key)) ||
+                groups.Values.Any(g => g.ContainsKey(key)))
                 throw new ArgumentException("Unapproved or active target");
             ulong ram = checked(Number(values[1]) * 1048576UL);
             ulong ssd = checked(Number(values[2]) * 1048576UL);
@@ -136,12 +154,13 @@ internal sealed class Tasks : IDisposable {
             disk |= ssd != 0;
             plan.Add(key, new [] {ram, ssd});
         }
-        if (disk ? depot == Guid.Empty || fields[2] != depot.ToString() : fields[2] != "-")
+        if (disk ? cache == Guid.Empty || fields[2] != cache.ToString() : fields[2] != "-")
             throw new ArgumentException("Unapproved cache volume");
         var group = new Dictionary<Guid,IBinding>();
         groups.Add(id, group);
         try {
-            foreach (var p in plan) group.Add(p.Key, bind(p.Key, p.Value[0], p.Value[1]));
+            foreach (var p in plan) group.Add(p.Key, bind(p.Key, cache, p.Value[0], p.Value[1],
+                approval != null && approval.Contains(p.Key.ToString())));
         } catch {
             Stop(id);
             throw;
@@ -174,6 +193,8 @@ internal sealed class Tasks : IDisposable {
             catch (Exception e) { error = error ?? e.Message; }
             rows.Add(new { id = g.Key, volume = p.Key.ToString(), counters });
         }
+        if (authorization != null) return error == null ? json.Serialize(new { rows, local = true })
+            : json.Serialize(new { rows, error, local = true });
         return error == null ? json.Serialize(new { rows }) : json.Serialize(new { rows, error });
     }
     public void Dispose() {
@@ -191,6 +212,14 @@ internal sealed class Host : ServiceBase {
     const string Name = "PrimoccheReadCache";
     Host(string[] args) {
         ServiceName = Name;
+        if (args.Length == 1 && args[0] == "--local") {
+            owner = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            tasks = new Tasks(id => Microsoft.Win32.Registry.GetValue(
+                @"HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\PrimoccheReadCache\Parameters",
+                id.ToString(CultureInfo.InvariantCulture), null) as string[],
+                (id, cache, ram, ssd, physical) => new Binding(id, cache, ram, ssd, physical));
+            return;
+        }
         owner = new SecurityIdentifier(args[0]);
         if (!owner.IsAccountSid()) throw new ArgumentException("Expected operator account SID");
         bool dataVolume = args[1] == "--data-volume";
@@ -248,7 +277,8 @@ internal sealed class Host : ServiceBase {
                 checked(ulong.Parse(args[3], CultureInfo.InvariantCulture) * 1048576UL)));
             return;
         }
-        if (args.Length < 3) throw new ArgumentException("Expected SID, L2 GUID or -, and source GUIDs");
+        if (args.Length < 3 && !(args.Length == 1 && args[0] == "--local"))
+            throw new ArgumentException("Expected --local or SID, L2 GUID or -, and source GUIDs");
         Run(new Host(args));
     }
 }

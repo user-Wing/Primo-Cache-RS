@@ -80,7 +80,8 @@ impl Session {
 }
 
 pub struct Dashboard {
-    pub editor: Option<Entity<Config>>,
+    editor: Option<gpui_kit::AnyWindowHandle>,
+    opening_editor: bool,
     pub kernel: Option<crate::kernel::Telemetry>,
     pub(crate) service: crate::kernel::ServiceView,
     pub(crate) groups: Vec<Spec>,
@@ -107,6 +108,9 @@ impl Dashboard {
             .map(|e| format!("配置读取失败，已禁止覆盖  {e}"));
         let groups = loaded.unwrap_or_default();
         let login = std::env::args().any(|a| a == "--login");
+        if !cfg!(test) && !login && storage::local_service_installed() {
+            cx.defer_in(window, |view, _, cx| view.refresh_service(cx));
+        }
         let active = groups
             .iter()
             .filter(|s| login && s.any_prefetch() && s.login)
@@ -116,10 +120,12 @@ impl Dashboard {
         window.on_window_should_close(cx, move |_, cx| {
             owner
                 .update(cx, |view, cx| {
+                    if view.service.managing || view.focus_editor(cx) {
+                        return false;
+                    }
                     for id in view.active.keys().copied().collect::<Vec<_>>() {
                         if let Err(e) = view.stop(id) {
                             view.message = format!("任务 #{id} 刷回失败  {e}");
-                            view.editor = None;
                             cx.notify();
                             return false;
                         }
@@ -153,7 +159,6 @@ impl Dashboard {
                             }
                             if session.history.sample(now, &session.snapshot.stats)
                                 && *id == view.selected.0
-                                && view.editor.is_none()
                                 && view.kernel.is_none()
                             {
                                 cx.notify();
@@ -175,6 +180,7 @@ impl Dashboard {
             metric: Metric::Hit,
             file_lab: login,
             editor: None,
+            opening_editor: false,
             kernel: None,
             service: Default::default(),
             confirm: None,
@@ -195,6 +201,9 @@ impl Dashboard {
     fn replace(&mut self, id: u64, new: Option<Spec>) -> Result<(), String> {
         if self.load_error {
             return Err("请先检查 groups.json".into());
+        }
+        if self.service.managing {
+            return Err("请等待服务操作完成".into());
         }
         if self.service.active(id) {
             return Err("请先停止对应的后台任务".into());
@@ -235,7 +244,6 @@ impl Dashboard {
     pub fn save(&mut self, spec: Spec, cx: &mut Context<Self>) -> Result<(), String> {
         self.replace(spec.id, Some(spec))?;
         self.message = "配置已保存".into();
-        self.editor = None;
         self.volumes = storage::volumes();
         cx.notify();
         Ok(())
@@ -275,7 +283,71 @@ impl Dashboard {
             .checked_add(1)
     }
 
+    fn focus_editor(&self, cx: &mut Context<Self>) -> bool {
+        self.opening_editor
+            || self.editor.is_some_and(|handle| {
+                handle
+                    .update(cx, |_, window, _| window.activate_window())
+                    .is_ok()
+            })
+    }
+
+    fn open_editor(&mut self, spec: Spec, adding: bool, cx: &mut Context<Self>) {
+        if self.focus_editor(cx) {
+            return;
+        }
+        let title = if adding {
+            "添加逻辑卷"
+        } else if self.groups.iter().any(|g| g.id == spec.id) {
+            "修改缓存任务"
+        } else {
+            "新建缓存任务"
+        };
+        let owner = cx.weak_entity();
+        let service = !self.file_lab;
+        self.opening_editor = true;
+        let opening = gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1000.), px(640.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(940.), px(570.))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(format!("{title} #{}  ·  PrimoCache-RS", spec.id).into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| Config::new(owner, spec, adding, service, window, cx)),
+        );
+        cx.spawn(async move |owner, cx| {
+            let opened = opening.await;
+            let _ = owner.update(cx, |view, cx| {
+                view.opening_editor = false;
+                match opened {
+                    Ok((handle, config)) => {
+                        view.editor = Some(handle);
+                        cx.observe_release(&config, |view, _, cx| {
+                            view.editor = None;
+                            cx.notify();
+                        })
+                        .detach();
+                    }
+                    Err(e) => view.message = format!("无法打开配置窗口  {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_editor(cx) {
+            return;
+        }
         let path = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -290,17 +362,14 @@ impl Dashboard {
                 Ok(Ok(_)) => return,
                 _ => Err("无法打开文件对话框".into()),
             };
-            let _ = owner.update_in(cx, |view, w, cx| {
+            let _ = owner.update_in(cx, |view, _, cx| {
                 let spec = result.and_then(|file| {
                     let id = view.next_id().ok_or("任务编号已用尽")?;
                     imported_spec(BufReader::new(file), id)
                 });
                 match spec {
                     Ok(spec) => {
-                        let owner = cx.weak_entity();
-                        view.editor = Some(
-                            cx.new(|cx| Config::new(owner, spec, false, !view.file_lab, w, cx)),
-                        );
+                        view.open_editor(spec, false, cx);
                         view.message.clear();
                     }
                     Err(e) => view.message = format!("导入失败  {e}"),
@@ -311,7 +380,10 @@ impl Dashboard {
         .detach();
     }
 
-    fn execute(&mut self, target: Target, op: Op, w: &mut Window, cx: &mut Context<Self>) {
+    fn execute(&mut self, target: Target, op: Op, cx: &mut Context<Self>) {
+        if matches!(op, Op::Delete) && self.focus_editor(cx) {
+            return;
+        }
         let (id, volume) = target;
         self.selected = target;
         self.confirm = None;
@@ -328,7 +400,7 @@ impl Dashboard {
             Spec {
                 id,
                 directory: std::env::temp_dir().display().to_string(),
-                ram: 512,
+                ram: if self.file_lab { 512 } else { SERVICE_RAM_MIB },
                 block: if self.file_lab { 64 } else { 4 },
                 ..Spec::default()
             }
@@ -339,10 +411,7 @@ impl Dashboard {
         };
         match op {
             Op::New | Op::Edit | Op::Add => {
-                let owner = cx.weak_entity();
-                self.editor = Some(cx.new(|cx| {
-                    Config::new(owner, spec, matches!(op, Op::Add), !self.file_lab, w, cx)
-                }));
+                self.open_editor(spec, matches!(op, Op::Add), cx);
             }
             Op::Export => self.export(spec, cx),
             Op::Delete => self.confirm = Some(id),
@@ -516,9 +585,8 @@ impl Dashboard {
                                 !delay && matches!(i, 8 | 9)
                                     || bound && matches!(op, Add | Delete | Edit),
                             )
-                            .on_click(move |_, w, cx| {
-                                let _ =
-                                    owner.update(cx, |view, cx| view.execute(target, op, w, cx));
+                            .on_click(move |_, _, cx| {
+                                let _ = owner.update(cx, |view, cx| view.execute(target, op, cx));
                             }),
                     );
                 }
@@ -957,9 +1025,6 @@ impl Render for Dashboard {
         if let Some(session) = &self.kernel {
             return session.view(self, cx).into_any_element();
         }
-        if let Some(editor) = &self.editor {
-            return editor.clone().into_any_element();
-        }
         let target = self.selected;
         let group = self.groups.iter().find(|g| g.id == target.0);
         let active = self.active.get(&target.0);
@@ -967,7 +1032,7 @@ impl Render for Dashboard {
             button(label, self.file_lab == file)
                 .px(px(8.))
                 .on_click(cx.listener(move |v, _, _, cx| {
-                    if v.file_lab == file {
+                    if v.file_lab == file || v.focus_editor(cx) {
                         return;
                     }
                     v.file_lab = file;
@@ -998,7 +1063,8 @@ impl Render for Dashboard {
         let control = |label: &'static str, op: Op, cx: &mut Context<Self>| {
             button(label, matches!(op, Op::Run))
                 .px(px(8.))
-                .on_click(cx.listener(move |v, _, w, cx| v.execute(target, op, w, cx)))
+                .on_click(cx.listener(move |v, _, _, cx| v.execute(target, op, cx)))
+                .test_support()
         };
         if let Some(id) = self.confirm {
             tools = tools
@@ -1078,12 +1144,13 @@ impl Render for Dashboard {
             }
         }
         if self.groups.is_empty() {
-            tree = tree.child(
-                div()
-                    .p(px(36.))
-                    .text_color(rgb(MUTED))
-                    .child("新建缓存任务，选择一个或多个逻辑卷。"),
-            );
+            tree = tree.child(div().p(px(36.)).text_color(rgb(MUTED)).child(
+                if !self.file_lab && !self.service.connected {
+                    "首次使用请点击左下角的“安装服务”，再新建缓存任务。"
+                } else {
+                    "新建缓存任务，选择一个或多个逻辑卷。"
+                },
+            ));
         }
         let mut message = self.message.clone();
         let mut warning = self.load_error || message.contains("失败");
@@ -1093,7 +1160,7 @@ impl Render for Dashboard {
                 warning = true;
             } else if message.is_empty() {
                 message = if !self.service.connected {
-                    "请连接服务以查询后台任务"
+                    "首次使用请安装服务，已有服务可直接连接"
                 } else if group.is_some_and(|s| {
                     s.sources
                         .iter()
@@ -1179,6 +1246,36 @@ impl Render for Dashboard {
                                 cx.notify();
                             }))
                             .test_support(),
+                    )
+                    .when(
+                        !self.file_lab && (!self.service.connected || self.service.local()),
+                        |bar| {
+                            let remove = self.service.local();
+                            let enabled = self.service.idle();
+                            bar.child(
+                                button(
+                                    if remove {
+                                        "卸载服务"
+                                    } else {
+                                        "安装服务"
+                                    },
+                                    !remove,
+                                )
+                                .h(px(26.))
+                                .when(!enabled, |b| b.opacity(0.5).cursor_default())
+                                .when(enabled, |b| {
+                                    b.on_click(cx.listener(move |v, _, w, cx| {
+                                        v.manage_service(
+                                            if remove { "remove" } else { "install" },
+                                            String::new(),
+                                            w,
+                                            cx,
+                                        );
+                                    }))
+                                })
+                                .test_support(),
+                            )
+                        },
                     )
                     .child(
                         div()
@@ -1266,6 +1363,93 @@ fn compact_statistics_fit_switch_and_copy(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn cancel_install_from_empty_dashboard(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{base::Root, point, test::TestWindowExt};
+    cx.update(gpui_kit::init);
+    let mut owner = None;
+    let (_handle, cx) = cx.add_window_view(|w, cx| {
+        let view = cx.new(|cx| Dashboard::new(w, cx, Ok(vec![])));
+        owner = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let owner = owner.unwrap();
+    cx.simulate_resize(size(px(940.), px(630.)));
+    cx.run_until_parked();
+    let pos = cx.update(|w, cx| {
+        w.render_frame(cx);
+        w.find("安装服务").bounds().origin + point(px(8.), px(8.))
+    });
+    cx.simulate_click(pos, Default::default());
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("取消");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let view = owner.read(cx);
+        assert!(!view.service.connected && view.service.idle());
+        assert!(view.service.message.is_empty() && view.groups.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn service_editor_saves_once_and_cancel_preserves_task(cx: &mut gpui_kit::TestAppContext) {
+    use gpui_kit::{VisualTestContext, base::Root, test::TestWindowExt};
+    let dir = storage::data_dir();
+    fs::create_dir(&dir).unwrap();
+    cx.update(gpui_kit::init);
+    let mut owner = None;
+    let (_handle, cx) = cx.add_window_view(|w, cx| {
+        let view = cx.new(|cx| Dashboard::new(w, cx, Ok(vec![])));
+        owner = Some(view.clone());
+        Root::new(view, w, cx)
+    });
+    let owner = owner.unwrap();
+    cx.simulate_resize(size(px(940.), px(630.)));
+    let drive = drives()
+        .into_iter()
+        .find(|d| storage::volume_id(d).is_some())
+        .unwrap();
+    for (op, finish) in [("新建任务", "确定"), ("配置", "取消")] {
+        cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click(op, cx);
+        });
+        cx.run_until_parked();
+        let handle = cx.update(|w, cx| {
+            w.render_frame(cx);
+            w.click("新建任务", cx);
+            w.click("文件实验", cx);
+            owner.read(cx).editor.unwrap()
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(cx.windows().len(), 2);
+            assert!(!owner.read(cx).file_lab);
+        });
+        let mut editor = VisualTestContext::from_window(handle, cx);
+        editor.simulate_resize(size(px(940.), px(570.)));
+        editor.update(|w, cx| {
+            w.render_frame(cx);
+            assert!(w.try_find("延时写入高级设置").is_none());
+            w.click(drive[..2].to_owned(), cx);
+            w.click(finish, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(cx.windows().len(), 1);
+            let view = owner.read(cx);
+            assert!(view.editor.is_none());
+            assert_eq!(view.selected, (1, None));
+            assert_eq!(view.groups, storage::load().unwrap());
+            assert_eq!(view.groups[0].sources, std::slice::from_ref(&drive));
+            assert_eq!(view.groups[0].ram, 128);
+        });
+    }
+    fs::remove_file(dir.join("groups.json")).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[gpui_kit::test]
 fn open_volume_menu_and_create_editor(cx: &mut gpui_kit::TestAppContext) {
     use gpui_kit::{MouseButton, base::Root, point, test::TestWindowExt};
     cx.update(gpui_kit::init);
@@ -1309,9 +1493,57 @@ fn open_volume_menu_and_create_editor(cx: &mut gpui_kit::TestAppContext) {
     cx.run_until_parked();
     cx.update(|window, cx| {
         window.render_frame(cx);
-        let config = owner.read(cx).editor.as_ref().unwrap().read(cx);
-        assert_eq!(config.spec.id, 3);
-        assert_eq!(config.spec.seconds, 0);
+        assert_eq!(cx.windows().len(), 2);
+        assert_eq!(owner.read(cx).groups.len(), 2);
+        assert!(window.find("刷新卷").bounds().size.width > px(0.));
+        let child = owner.read(cx).editor.unwrap();
+        child
+            .update(cx, |_, window, cx| {
+                let root = window.root::<Root>().unwrap().unwrap();
+                let config = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Config>()
+                    .ok()
+                    .unwrap();
+                assert_eq!(config.read(cx).spec.id, 3);
+                assert_eq!(config.read(cx).spec.seconds, 0);
+                window.remove_window();
+            })
+            .unwrap();
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert!(owner.read(cx).editor.is_none());
+        assert_eq!(cx.windows().len(), 1);
+    });
+    cx.simulate_mouse_down(target, MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(target, MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let pos = cx.update(|window, cx| {
+        window.render_frame(cx);
+        let menu = window.find("popup-menu").bounds();
+        menu.origin + point(48., f32::from(menu.size.height) - 44.)
+    });
+    cx.simulate_click(pos, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(cx.windows().len(), 2);
+        let child = owner.read(cx).editor.unwrap();
+        child
+            .update(cx, |_, window, cx| {
+                let root = window.root::<Root>().unwrap().unwrap();
+                let config = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<Config>()
+                    .ok()
+                    .unwrap();
+                assert_eq!(config.read(cx).spec, owner.read(cx).groups[0]);
+            })
+            .unwrap();
     });
     drop(handle);
 }

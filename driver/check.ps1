@@ -26,6 +26,8 @@ foreach ($script in 'control.ps1', 'vhd-test.ps1', 'LabDisk.ps1', 'replug.ps1', 
     if ($errors) { throw $errors[0].Message }
 }
 Add-Type -Path "$PSScriptRoot\PrimoLab.cs","$PSScriptRoot\VhdLab.cs","$PSScriptRoot\WalProbe.cs"
+$null = [Parser]::ParseInput([IO.File]::ReadAllText("$PSScriptRoot\setup.ps1"), [ref]$tokens, [ref]$errors)
+if ($errors) { throw $errors[0].Message }
 Write-Output 'Controller and VHDX probe syntax and C# compilation verified. No driver loaded.'
 
 $vcvars = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `

@@ -23,6 +23,7 @@ use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 const BLUE: u32 = 0x0875cc;
 const LINE: u32 = 0xd7dfe8;
 const MUTED: u32 = 0x5b6979;
+const SERVICE_RAM_MIB: u64 = 128;
 
 mod dashboard;
 mod kernel;
@@ -935,6 +936,7 @@ impl Render for Config {
                     root.trim_end_matches('\\'),
                     self.spec.sources.contains(&root),
                 )
+                .test_support()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if let Some(i) = view.spec.sources.iter().position(|v| v == &root) {
                         view.spec.sources.remove(i);
@@ -960,8 +962,16 @@ impl Render for Config {
             );
         let presets = row().child("预设配置").children(
             [
-                ("仅内存", 2048, 0),
-                ("双级缓存", 512, 4096),
+                (
+                    "仅内存",
+                    if self.service { SERVICE_RAM_MIB } else { 2048 },
+                    0,
+                ),
+                (
+                    "双级缓存",
+                    if self.service { SERVICE_RAM_MIB } else { 512 },
+                    4096,
+                ),
                 ("仅 SSD", 0, 4096),
             ]
             .map(|(label, ram, ssd)| {
@@ -988,21 +998,22 @@ impl Render for Config {
                     .text_color(rgb(0xb42c30))
                     .child(self.message.clone()),
             )
-            .child(save_button().on_click(cx.listener(|view, _, _, cx| {
-                if let Err(e) = view.save(cx) {
-                    view.message = e;
-                }
-                cx.notify();
-            })))
+            .child(
+                save_button()
+                    .test_support()
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        match view.save(cx) {
+                            Ok(()) => window.remove_window(),
+                            Err(e) => view.message = e,
+                        }
+                        cx.notify();
+                    })),
+            )
             .child(
                 button("取消", false)
                     .w(px(94.))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        let _ = view.owner.update(cx, |owner, cx| {
-                            owner.editor = None;
-                            cx.notify();
-                        });
-                    })),
+                    .test_support()
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
             );
         div()
             .size_full()
@@ -1032,7 +1043,7 @@ impl Render for Config {
                             .child(if self.service {
                         panel("后台读缓存")
                          .child("写入直通　·　粒度固定 4 KiB")
-                         .child("只向授权服务发送目标和缓存卷标识及读容量。文件实验的预取、缓写和写空间不会应用到后台。")
+                         .child("请选择非系统盘上的 NTFS 测试卷。后台缓存总内存含索引与缓冲区，不超过物理内存的 1/16。")
                          .child(format!("可用读比例　L1 {}%　L2 {}%",self.spec.ram_read.unwrap_or(100),self.spec.ssd_read.unwrap_or(100)))
                          .child("在目标逻辑卷专属设置中选择各卷使用的缓存层并核对分配容量。")
                          .child(div().text_color(rgb(MUTED)).child("二级目录只用于确定缓存卷，实际文件由服务管理。保存后需在主界面手动启动。"))
@@ -1097,6 +1108,34 @@ fn editor_switches_volume_and_advanced_settings(cx: &mut gpui_kit::TestAppContex
 }
 
 fn main() {
+    // The distribution uses requireAdministrator. Direct Cargo builds still
+    // carry GPUI's asInvoker manifest.
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW};
+    use windows_sys::core::w;
+    if unsafe { IsUserAnAdmin() } == 0 {
+        if !std::env::args().any(|a| a == "--elevated")
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+            let args = if std::env::args().any(|a| a == "--login") {
+                w!("--elevated --login")
+            } else {
+                w!("--elevated")
+            };
+            unsafe {
+                ShellExecuteW(
+                    ptr::null_mut(),
+                    w!("runas"),
+                    path.as_ptr(),
+                    args,
+                    ptr::null(),
+                    1,
+                );
+            }
+        }
+        return;
+    }
     gpui_kit::application()
         .with_assets(Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)

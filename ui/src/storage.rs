@@ -1,11 +1,16 @@
-use super::{Spec, data_dir, drives, legacy};
+#[cfg(not(test))]
+use super::data_dir;
+use super::{Spec, drives, legacy};
 use std::{collections::BTreeMap, fs, io, ptr::null_mut};
 use windows_sys::Win32::{
     Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetVolumeInformationW,
         GetVolumeNameForVolumeMountPointW,
     },
-    System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegDeleteKeyValueW, RegSetKeyValueW},
+    System::Registry::{
+        HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_SZ, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+        RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    },
 };
 
 fn wide(s: &str) -> Vec<u16> {
@@ -13,6 +18,27 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub type Volumes = BTreeMap<String, [String; 5]>;
+
+pub fn local_service_installed() -> bool {
+    let key = wide(r"SYSTEM\CurrentControlSet\Services\PrimoccheReadCache");
+    let mut value = [0u16; 512];
+    let mut bytes = std::mem::size_of_val(&value) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            wide("ImagePath").as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            null_mut(),
+            value.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    status == 0
+        && String::from_utf16_lossy(&value)
+            .trim_end_matches('\0')
+            .ends_with("\" --local")
+}
 
 pub fn volume_id(root: &str) -> Option<String> {
     let mut name = [0u16; 64];
@@ -69,6 +95,11 @@ pub fn volumes() -> Volumes {
         }
     }
     info
+}
+
+#[cfg(test)]
+pub(super) fn data_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("primocche-groups-{}", std::process::id()))
 }
 
 pub fn load() -> io::Result<Vec<Spec>> {

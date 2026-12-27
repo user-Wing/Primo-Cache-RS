@@ -50,9 +50,31 @@ Push-Location $root
 try {
     & cargo rustc --release --locked --target-dir target --bin primocche-rs -- -C target-feature=+crt-static
     if ($LASTEXITCODE) {throw 'CLI build failed'}
+    & "$root\driver\service-build.ps1"
+    & powershell.exe -NonInteractive -NoProfile -File "$root\driver\build.ps1" -DataVolume
+    if ($LASTEXITCODE) {throw 'Driver build failed'}
+    $sign = & powershell.exe -NonInteractive -NoProfile -File "$root\driver\sign-test.ps1" -DataVolume
+    if ($LASTEXITCODE) {throw 'Driver signing failed'}
+    $package = ($sign | Where-Object {$_ -like 'Test package: *'}) -replace '^Test package: '
+    $sys = Join-Path $package 'primocche.sys'
+    $env:PRIMO_TEST_SYS = (Get-FileHash -LiteralPath $sys).Hash
+    $env:PRIMO_TEST_SERVICE = (Get-FileHash -LiteralPath $files['PrimoccheReadCache.exe']).Hash
     & cargo rustc --release --locked --manifest-path ui/Cargo.toml --target-dir target/ui --bin primocche-ui -- -C target-feature=+crt-static
     if ($LASTEXITCODE) {throw 'UI build failed'}
-    & "$root\driver\service-build.ps1"
+    # GPUI already embeds a manifest. Keep its DPI and compatibility settings.
+    $kits = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots').KitsRoot10
+    $mt = Join-Path $kits 'bin\10.0.26100.0\x64\mt.exe'
+    $app = 'target\ui\primocache-rs.exe'
+    Copy-Item -LiteralPath $files['primocache-rs.exe'] -Destination $app -Force
+    $files['primocache-rs.exe'] = $app
+    $xml = 'target\ui\app.manifest'
+    & $mt -nologo "-inputresource:$app;#1" "-out:$xml"
+    if ($LASTEXITCODE) {throw 'Cannot read GPUI manifest'}
+    $text = Get-Content -LiteralPath $xml -Raw
+    if (!$text.Contains('level="asInvoker"')) {throw 'Unexpected GPUI manifest'}
+    $text.Replace('level="asInvoker"','level="requireAdministrator"') | Set-Content -LiteralPath $xml -Encoding utf8NoBOM
+    & $mt -nologo -manifest $xml "-outputresource:$app;#1"
+    if ($LASTEXITCODE) {throw 'Cannot embed administrator manifest'}
     $null = New-Item -ItemType Directory -Path $live -Force
     foreach ($name in $files.Keys) {
         $path = Join-Path $live $name
@@ -60,5 +82,12 @@ try {
         [IO.File]::Copy((Join-Path $root $files[$name]), $path, $true)
     }
     Get-Manifest | Set-Content -LiteralPath $manifest -Encoding utf8
+    # The test driver is deliberately absent from the public archive list.
+    $local = Join-Path $live 'primocche-test.sys'
+    if ((Test-Path -LiteralPath $local) -and (Get-Item -LiteralPath $local).LinkType) {throw 'Unexpected driver link'}
+    [IO.File]::Copy($sys, $local, $true)
     "Ready for review: $live ($label)"
-} finally {Pop-Location}
+} finally {
+    Remove-Item Env:PRIMO_TEST_SYS,Env:PRIMO_TEST_SERVICE -ErrorAction SilentlyContinue
+    Pop-Location
+}

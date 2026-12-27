@@ -31,6 +31,19 @@ internal static class ServiceTest {
         Assert(!Binding.Eligible(false, false, true, "NTFS", 0u));
         Assert(!Binding.Eligible(false, false, false, "exFAT", 0u));
         var id = WindowsIdentity.GetCurrent().User;
+        string approved = "start 7 - " + A + ",16,0";
+        using (var local = new Tasks(task => task == 7 ? new[] {approved, A} : null,
+            (v, depot, ram, disk, physical) => {
+                Assert(v.ToString() == A && depot == Guid.Empty && physical && ram == 16 * 1048576 && disk == 0);
+                return new Mock(v);
+            })) {
+            Assert(local.Handle("status").Contains("\"local\":true"));
+            Assert(local.Handle("start 8 - " + A + ",16,0").Contains("\"error\""));
+            Assert(local.Handle(approved.Replace(A,B)).Contains("\"error\""));
+            Assert(local.Handle(approved.Replace("16,0","32,0")).Contains("\"error\""));
+            Assert(active == 0 && !local.Handle(approved).Contains("\"error\"") && active == 1);
+            Assert(!local.Handle("stop 7").Contains("\"error\"") && active == 0);
+        }
         var hub = new Tasks(new string[] { Cache, A, B }, (v, r, s) => new Mock(v));
         foreach (string cmd in new [] {
             "stop 1", "load driver.sys", "start 1 - C:\\,32,0", "start 1 - " + A + ",0,0",

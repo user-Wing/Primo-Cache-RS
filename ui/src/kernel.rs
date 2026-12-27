@@ -2,6 +2,7 @@
 use super::*;
 use serde::Deserialize;
 pub(crate) mod service;
+mod setup;
 pub(crate) use service::ServiceView;
 use std::{
     io::{self, Write},

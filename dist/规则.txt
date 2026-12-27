@@ -2,6 +2,8 @@
 
 1. 在仓库根目录执行 pwsh -NoProfile -File tools/dist.ps1。
    刷新 dist/primocache-rs 中的最新版构建和 SHA256SUMS.txt。
+   本地额外生成 primocche-test.sys，安装时由主程序校验服务和驱动哈希。
+   此文件仅供测试模式使用，不列入公开清单，不随压缩包分发。
    保留 data 里的配置、预取记录和其他用户文件。构建前先退出程序。
 2. 打开 dist/primocache-rs/primocache-rs.exe 复查界面。
    如果修改过代码，重新执行第一步并复查。

@@ -10,6 +10,8 @@ use std::{
 struct Reply {
     rows: Vec<Binding>,
     error: Option<String>,
+    #[serde(default)]
+    local: bool,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +95,7 @@ pub(crate) struct ServiceView {
     reply: Reply,
     pub connected: bool,
     pending: Option<Instant>,
+    pub managing: bool,
     poll: Option<Instant>,
     pub message: String,
     // Empty GUID stores the aggregate only when all members reported counters.
@@ -105,7 +108,15 @@ impl ServiceView {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.managing || self.pending.is_some()
+    }
+
+    pub fn local(&self) -> bool {
+        self.reply.local
+    }
+
+    pub fn idle(&self) -> bool {
+        self.reply.rows.is_empty() && !self.busy()
     }
 
     pub fn reset(&mut self, id: u64) {
@@ -359,7 +370,83 @@ impl Dashboard {
         self.send_service("status".into(), cx);
     }
 
-    pub(crate) fn toggle_service(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(crate) fn manage_service(
+        &mut self,
+        action: &'static str,
+        request: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.service.busy() || (action == "remove" && !self.service.idle()) {
+            return;
+        }
+        let targets;
+        let (title, details) = match action {
+            "prepare" => {
+                let Some(task) = self.groups.iter().find(|g| g.id == self.selected.0) else {
+                    return;
+                };
+                targets = format!(
+                    "任务 #{}　{}\n首次绑定会重新启动所选卷设备，可能短暂中断访问。请先关闭正在使用这些卷的程序。",
+                    task.id,
+                    task.sources.join("、")
+                );
+                ("启动后台任务", targets.as_str())
+            }
+            "remove" => ("卸载服务", "移除本程序的后台服务和测试驱动，保留任务配置。"),
+            _ => (
+                "安装服务",
+                "安装并启动本机读缓存服务，登记按需加载的测试驱动。仅限已开启测试签名的 Windows，本次不会绑定卷。",
+            ),
+        };
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            title,
+            Some(details),
+            &[
+                gpui_kit::PromptButton::ok(title),
+                gpui_kit::PromptButton::cancel("取消"),
+            ],
+            cx,
+        );
+        self.service.managing = true;
+        self.service.message.clear();
+        self.message = format!("正在{title}…");
+        cx.notify();
+        cx.spawn(async move |owner, cx| {
+            let result = if matches!(answer.await, Ok(0)) {
+                Some(
+                    cx.background_spawn(
+                        async move { setup::run(action, &request).map(|_| request) },
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            let _ = owner.update(cx, |v, cx| {
+                v.service.managing = false;
+                v.message.clear();
+                match result {
+                    None => {}
+                    Some(Err(e)) => v.service.message = e,
+                    Some(Ok(_)) if action == "remove" => {
+                        v.service = ServiceView::default();
+                        v.message = "服务已卸载，已保留任务配置".into();
+                    }
+                    Some(Ok(cmd)) if action == "prepare" => v.send_service(cmd, cx),
+                    Some(Ok(_)) => {
+                        v.message = "服务已安装并启动".into();
+                        v.refresh_service(cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_service(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.service.busy() || !self.service.connected {
             return;
         }
@@ -380,6 +467,9 @@ impl Dashboard {
         };
         self.message.clear();
         match request {
+            Ok(cmd) if self.service.local() && cmd.starts_with("start ") => {
+                self.manage_service("prepare", cmd, window, cx);
+            }
             Ok(cmd) => self.send_service(cmd, cx),
             Err(e) => {
                 self.service.message = e;
@@ -448,8 +538,8 @@ pub(super) fn panel(view: &Dashboard, cx: &mut Context<Dashboard>) -> Div {
     if selected.is_some() && s.connected && !s.active(id) {
         bar = bar.child(
             button(&format!("启动任务 #{id} 读缓存"), true).on_click(cx.listener(
-                move |v, _, _, cx| {
-                    v.toggle_service(id, cx);
+                move |v, _, window, cx| {
+                    v.toggle_service(id, window, cx);
                 },
             )),
         );
@@ -601,6 +691,7 @@ mod tests {
         b[10] = n << 20;
         b[3] = n;
         Reply {
+            local: true,
             rows: vec![
                 Binding {
                     id: 42,
